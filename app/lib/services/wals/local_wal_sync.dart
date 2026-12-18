@@ -31,6 +31,14 @@ const _liveCaptureMaxAgeSeconds = 6 * 60 * 60;
 /// backend's 600s stale guard (backend/database/sync_jobs.py).
 const _syncUploadBatchLimit = 5;
 
+/// Pending audio that belongs to no conversation yet is sent one discussion at
+/// a time: the server makes one conversation of a batch. A self-hosted job has
+/// no stale guard, its lease is renewed while it runs.
+const _discussionBatchLimit = 30;
+
+/// Same pause as the server's OLLOMI_CONVERSATION_GAP_MINUTES default.
+const _discussionGapSeconds = 10 * 60;
+
 enum SyncJobTerminalPolicy { wait, acknowledge, retry }
 
 /// The shared WAL acknowledgement boundary for async sync jobs.
@@ -73,10 +81,18 @@ List<Wal> nextSyncUploadBatch(List<Wal> pending, int nowSeconds) {
   if (ordered.isEmpty) return const [];
   final conversationId = ordered.first.conversationId;
   final locationKey = _walLocationBatchKey(ordered.first);
-  return ordered
+  final related = ordered
       .where((wal) => wal.conversationId == conversationId && _walLocationBatchKey(wal) == locationKey)
-      .take(_syncUploadBatchLimit)
       .toList();
+  if (conversationId != null) return related.take(_syncUploadBatchLimit).toList();
+
+  final discussion = [related.first];
+  for (final wal in related.skip(1)) {
+    final pause = discussion.last.timerStart - (wal.timerStart + wal.seconds);
+    if (pause > _discussionGapSeconds || discussion.length == _discussionBatchLimit) break;
+    discussion.add(wal);
+  }
+  return discussion;
 }
 
 class LocalWalSyncImpl implements LocalWalSync {

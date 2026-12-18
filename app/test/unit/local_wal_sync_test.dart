@@ -294,17 +294,26 @@ void main() {
       expect(batch.length, 3);
     });
 
-    test('a batch never exceeds the limit that keeps a job inside the backend stale guard', () {
+    test('a discussion is sent whole, up to thirty recordings', () {
       const now = 2000000000;
       final historical = List.generate(
-        25,
-        (index) => Wal(timerStart: now - 7 * 60 * 60 - index, codec: BleAudioCodec.opus, seconds: 60),
+        45,
+        (index) => Wal(timerStart: now - 7 * 60 * 60 - index * 60, codec: BleAudioCodec.opus, seconds: 60),
       );
 
       final batch = nextSyncUploadBatch(historical.reversed.toList(), now);
 
-      expect(batch.length, 5);
-      expect(batch.map((wal) => wal.timerStart), historical.take(5).map((wal) => wal.timerStart));
+      expect(batch.map((wal) => wal.timerStart), historical.take(30).map((wal) => wal.timerStart));
+    });
+
+    test('recordings made hours apart are never sent together', () {
+      const now = 2000000000;
+      Wal at(int start) => Wal(timerStart: start, codec: BleAudioCodec.opus, seconds: 60);
+      final evening = [at(now - 3600), at(now - 3660)];
+      final morning = [at(now - 9 * 3600)];
+
+      expect(nextSyncUploadBatch([...morning, ...evening], now), evening);
+      expect(nextSyncUploadBatch(morning, now), morning);
     });
 
     test('historical WALs with different recording locations are never uploaded as one conversation batch', () {
