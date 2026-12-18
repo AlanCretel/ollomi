@@ -41,3 +41,27 @@ def test_password_reset_migration_creates_and_drops_table(tmp_path, monkeypatch)
     command.downgrade(cfg, "0002")
     engine_test.dispose()
     engine.cache_clear()
+
+
+def test_refresh_retry_migration_upgrades_an_existing_database(tmp_path, monkeypatch):
+    database_url = "sqlite:///" + str(tmp_path / "existing.sqlite")
+    monkeypatch.setenv("OLLOMI_DATABASE_URL", database_url)
+    from selfhost.config import settings
+    from selfhost.db import engine
+
+    settings.cache_clear()
+    engine.cache_clear()
+    cfg = _config(database_url)
+    engine_test = create_engine(database_url)
+
+    def columns():
+        return {column["name"] for column in inspect(engine_test).get_columns("sessions")}
+
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "0003")
+    assert "previous_refresh_hash" not in columns()
+    command.upgrade(cfg, "head")
+    assert {"previous_refresh_hash", "previous_refresh_until"} <= columns()
+    engine_test.dispose()
+    settings.cache_clear()
+    engine.cache_clear()

@@ -3,7 +3,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 
 from selfhost.config import settings
 from selfhost.db import AIProfile, Job, Session, User, emit, transaction
@@ -110,7 +110,16 @@ def refresh(body: Refresh):
 @router.post("/v1/auth/logout")
 def logout(body: Refresh):
     with transaction() as db:
-        db.execute(update(Session).where(Session.refresh_hash == digest(body.refresh_token)).values(revoked=True))
+        db.execute(
+            update(Session)
+            .where(
+                or_(
+                    Session.refresh_hash == digest(body.refresh_token),
+                    Session.previous_refresh_hash == digest(body.refresh_token),
+                )
+            )
+            .values(revoked=True)
+        )
     return {"status": "ok"}
 
 
@@ -263,15 +272,12 @@ def save_profile(body, profile_id=None):
             other_dimensions = {
                 (other.capabilities or {}).get("dimensions")
                 for other in db.scalars(
-                    select(AIProfile).where(
-                        AIProfile.purpose == "embedding", AIProfile.enabled.is_(True)
-                    )
+                    select(AIProfile).where(AIProfile.purpose == "embedding", AIProfile.enabled.is_(True))
                 )
                 if other.id != row.id and (other.capabilities or {}).get("managed_by") != "env"
             }
             if other_dimensions and (
-                not row.capabilities.get("dimensions")
-                or other_dimensions != {row.capabilities["dimensions"]}
+                not row.capabilities.get("dimensions") or other_dimensions != {row.capabilities["dimensions"]}
             ):
                 raise HTTPException(422, "Embedding fallbacks require the same explicit dimensions")
         if body.options is not None:

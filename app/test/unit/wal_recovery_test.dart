@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:omi/backend/preferences.dart';
 import 'package:omi/backend/schema/bt_device/bt_device.dart';
+import 'package:omi/services/auth/auth_token_result.dart';
+import 'package:omi/services/auth_service.dart';
 import 'package:omi/services/wals/wal.dart';
 import 'package:omi/services/wals/local_wal_sync.dart';
 import 'package:omi/services/wals/wal_interfaces.dart';
@@ -531,6 +533,120 @@ void main() {
         );
         if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
       }
+    });
+  });
+
+  group('recordings list across sign-in', () {
+    const name = 'audio_omi_opus_fs320_16000_1_fs320_1700000000.bin';
+    late Directory tempDir;
+    final auth = AuthService.instance;
+
+    void signIn(String uid) => auth.currentUser = AuthUserSnapshot(uid: uid, email: '$uid@local', displayName: uid);
+
+    Wal recording(int start) => Wal(
+          timerStart: start,
+          codec: BleAudioCodec.opusFS320,
+          seconds: 60,
+          status: WalStatus.miss,
+          storage: WalStorage.disk,
+          device: 'omi',
+        );
+
+    Future<File> audioFile(String fileName, {Duration age = const Duration(hours: 1)}) async {
+      final file = File('${tempDir.path}/$fileName');
+      await file.writeAsBytes(List.filled(24000, 1));
+      await file.setLastModified(DateTime.now().subtract(age));
+      return file;
+    }
+
+    setUp(() async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      await SharedPreferencesUtil.init();
+      tempDir = await Directory.systemTemp.createTemp('wal_sign_in_');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/path_provider'),
+        (call) async => call.method == 'getApplicationDocumentsDirectory' ? tempDir.path : null,
+      );
+      await WalFileManager.init();
+    });
+
+    tearDown(() async {
+      auth.currentUser = null;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/path_provider'),
+        null,
+      );
+      if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+    });
+
+    test('an app started signed out keeps the recordings of the user who signs in', () async {
+      signIn('alan');
+      await WalFileManager.saveWals([recording(1700000100), recording(1700000200)]);
+
+      auth.currentUser = null;
+      final sync = LocalWalSyncImpl(_FakeListener())..start();
+      addTearDown(sync.stop);
+      expect(await sync.getAllWals(), isEmpty);
+
+      signIn('alan');
+      await sync.addExternalWal(recording(1700000300));
+
+      expect((await sync.getAllWals()).map((w) => w.timerStart).toSet(), {1700000100, 1700000200, 1700000300});
+      expect(await WalFileManager.loadWals(), hasLength(3));
+    });
+
+    test('a save before the list was read adds to it', () async {
+      signIn('alan');
+      await WalFileManager.saveWals([recording(1700000100)]);
+      await WalFileManager.init();
+
+      await WalFileManager.saveWals([recording(1700000200)]);
+
+      expect(await WalFileManager.loadWals(), hasLength(2));
+      // Once read, the caller's list is complete and absence means deletion.
+      await WalFileManager.saveWals([recording(1700000200)]);
+      expect(await WalFileManager.loadWals(), hasLength(1));
+    });
+
+    test('recordings of the previous account are not offered to the next one', () async {
+      signIn('alan');
+      await WalFileManager.saveWals([recording(1700000100)]);
+      final sync = LocalWalSyncImpl(_FakeListener())..start();
+      addTearDown(sync.stop);
+      expect(await sync.getAllWals(), hasLength(1));
+
+      signIn('other');
+      expect(await sync.getMissingWals(), isEmpty);
+
+      signIn('alan');
+      expect(await sync.getMissingWals(), hasLength(1));
+    });
+
+    test('audio that lost its entry is listed again at startup', () async {
+      signIn('alan');
+      await audioFile(name);
+      await audioFile('audio_omibatch_opus_fs320_16000_1_fs320_1700000001.bin');
+      await audioFile('audio_omi_opus_fs320_16000_1_fs320_1700000002.bin', age: Duration.zero);
+
+      final sync = LocalWalSyncImpl(_FakeListener())..start();
+      addTearDown(sync.stop);
+      final wal = (await sync.getMissingWals()).single;
+
+      expect(wal.filePath, name);
+      expect(wal.getFileName(), name);
+      expect(wal.timerStart, 1700000000);
+      expect(wal.codec, BleAudioCodec.opusFS320);
+      expect(await WalFileManager.loadWals(), hasLength(1));
+    });
+
+    test('unlisted audio is never attributed when another account used the phone', () async {
+      signIn('other');
+      await WalFileManager.saveWals([recording(1700000100)]);
+      await audioFile(name);
+
+      signIn('alan');
+      expect(await WalFileManager.findUnlistedRecordings([]), isEmpty);
     });
   });
 }

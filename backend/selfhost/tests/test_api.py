@@ -12,8 +12,13 @@ def test_auth_rotation_revocation(client, admin):
     ).json()
     rotated = client.post("/v1/auth/refresh", json={"refresh_token": login["refresh_token"]})
     assert rotated.status_code == 200
+    # The answers to two refreshes are lost: the phone still holds the first token.
+    retried = client.post("/v1/auth/refresh", json={"refresh_token": login["refresh_token"]})
+    assert retried.status_code == 200
+    # Only the latest answer and the token it replaced stay valid.
+    assert client.post("/v1/auth/refresh", json={"refresh_token": rotated.json()["refresh_token"]}).status_code == 401
+    session = client.post("/v1/auth/refresh", json={"refresh_token": retried.json()["refresh_token"]}).json()
     assert client.post("/v1/auth/refresh", json={"refresh_token": login["refresh_token"]}).status_code == 401
-    session = rotated.json()
     assert client.post("/v1/auth/logout", json={"refresh_token": session["refresh_token"]}).status_code == 200
     assert (
         client.get(
@@ -22,6 +27,27 @@ def test_auth_rotation_revocation(client, admin):
         ).status_code
         == 401
     )
+
+
+def test_replaced_refresh_token_expires_and_dies_with_its_session(client, monkeypatch):
+    from datetime import timedelta
+
+    from selfhost import security
+
+    credentials = {"email": "admin@test.local", "password": "admin-password-123"}
+
+    def refresh(token):
+        return client.post("/v1/auth/refresh", json={"refresh_token": token})
+
+    lost = client.post("/v1/auth/login", json=credentials).json()["refresh_token"]
+    assert refresh(lost).status_code == 200
+    client.post("/v1/auth/logout", json={"refresh_token": lost})
+    assert refresh(lost).status_code == 401
+
+    monkeypatch.setattr(security, "REFRESH_RETRY_WINDOW", timedelta(seconds=-1))
+    late = client.post("/v1/auth/login", json=credentials).json()["refresh_token"]
+    assert refresh(late).status_code == 200
+    assert refresh(late).status_code == 401
 
 
 def test_private_cloud_sync_is_persistent_and_user_scoped(client, admin, other):

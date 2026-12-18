@@ -2,10 +2,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:omi/backend/preferences.dart';
 import 'package:omi/backend/schema/bt_device/bt_device.dart';
+import 'package:omi/services/auth_service.dart';
 import 'package:omi/services/wals.dart';
+import 'package:omi/utils/batch_recording.dart';
 import 'package:omi/utils/logger.dart';
 
 class WalFileManager {
@@ -17,7 +20,12 @@ class WalFileManager {
   static File? _walFile;
   static File? _walBackupFile;
 
+  /// Accounts whose stored list was read since [init]. Until then a caller's
+  /// list is incomplete and [saveWals] must not treat absence as deletion.
+  static final Set<String> _ownersRead = {};
+
   static Future<void> init() async {
+    _ownersRead.clear();
     final directory = await getApplicationDocumentsDirectory();
     _walFile = File('${directory.path}/$_walFileName');
     _walBackupFile = File('${directory.path}/$_walBackupFileName');
@@ -28,6 +36,8 @@ class WalFileManager {
       await init();
     }
 
+    final owner = Wal.currentStorageOwner;
+    _ownersRead.add(owner);
     if (_walFile == null || !_walFile!.existsSync()) {
       Logger.debug('WAL file does not exist, returning empty list');
       return [];
@@ -52,7 +62,7 @@ class WalFileManager {
     }
 
     final walsList = jsonData['wals'] as List;
-    return Wal.fromJsonList(walsList).where((wal) => wal.storageOwner == Wal.currentStorageOwner).toList();
+    return Wal.fromJsonList(walsList).where((wal) => wal.storageOwner == owner).toList();
   }
 
   static Future<bool> saveWals(List<Wal> wals) async {
@@ -71,7 +81,19 @@ class WalFileManager {
     final List<dynamic> preserved = [];
     if (await _walFile!.exists()) {
       final previous = jsonDecode(await _walFile!.readAsString()) as Map<String, dynamic>;
-      preserved.addAll((previous['wals'] as List).where((wal) => wal['storage_owner'] != owner));
+      // An app started signed out loads no list. After the user signs in, a
+      // save must add to their stored recordings instead of replacing them.
+      final unread = !_ownersRead.contains(owner);
+      final ids = wals.map((wal) => wal.id).toSet();
+      preserved.addAll(
+        (previous['wals'] as List).where(
+          (wal) =>
+              wal['storage_owner'] != owner ||
+              (unread && !ids.contains('${wal['device'] ?? 'phone'}_${wal['timer_start']}')),
+        ),
+      );
+    } else {
+      _ownersRead.add(owner);
     }
     final jsonData = {
       'version': 1,
@@ -138,7 +160,64 @@ class WalFileManager {
   }
 
   static Future<void> clearAll() async {
+    await loadWals(); // A deliberate clear covers the whole stored list.
     await saveWals([]); // Other accounts keep their recordings and recovery metadata.
+  }
+
+  static final RegExp _recordingName = RegExp(
+    r'^audio_([a-z0-9]+)_(?:opus|opus_fs320|pcm16|pcm8|lc3_fs1030)_\d+_\d+_fs\d+_\d{10}\.bin$',
+  );
+
+  /// Audio files on disk that no stored list mentions, ready to be listed again.
+  ///
+  /// A file does not say which account recorded it, so nothing is returned when
+  /// this phone has known another account. Recent files are left alone: they may
+  /// still be written, or be about to be listed by their writer.
+  static Future<List<Wal>> findUnlistedRecordings(List<Wal> known, {DateTime? now}) async {
+    if (_walFile == null || AuthService.instance.currentUser == null) return [];
+    final owner = Wal.currentStorageOwner;
+    final preferences = await SharedPreferences.getInstance();
+    if (preferences.getKeys().any((key) => key.startsWith('ollomi.cache.') && key != 'ollomi.cache.$owner')) return [];
+
+    final listed = <String>{
+      for (final wal in known) ...[wal.getFileName() as String, if (wal.filePath != null) wal.filePath!.split('/').last],
+    };
+    if (await _walFile!.exists()) {
+      final stored = jsonDecode(await _walFile!.readAsString()) as Map<String, dynamic>;
+      for (final wal in Wal.fromJsonList(stored['wals'] as List)) {
+        final signedIn = wal.storageOwner != 'unassigned' && !wal.storageOwner.endsWith('|');
+        if (signedIn && wal.storageOwner != owner) return [];
+        listed.add(wal.getFileName() as String);
+        if (wal.filePath != null) listed.add(wal.filePath!.split('/').last);
+      }
+    }
+
+    final settledBefore = (now ?? DateTime.now()).subtract(const Duration(minutes: 10));
+    final found = <Wal>[];
+    await for (final entity in _walFile!.parent.list()) {
+      if (entity is! File) continue;
+      final name = entity.path.split('/').last;
+      final device = _recordingName.firstMatch(name)?.group(1);
+      // Transcribe Later files have their own list, built from the directory.
+      if (device == null || device.startsWith(batchRecordingDevice) || listed.contains(name)) continue;
+      final info = BatchRecordingInfo.fromFileName(name);
+      final stat = await entity.stat();
+      if (info == null || stat.size == 0 || stat.modified.isAfter(settledBefore)) continue;
+      found.add(
+        Wal(
+          timerStart: info.timerStart,
+          codec: info.codec,
+          sampleRate: info.sampleRate,
+          seconds: info.estimateSeconds(stat.size),
+          status: WalStatus.miss,
+          storage: WalStorage.disk,
+          filePath: name,
+          device: device,
+          storageOwner: owner,
+        ),
+      );
+    }
+    return found;
   }
 
   static Future<bool> ownsFiles(List<File> files) async {

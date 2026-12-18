@@ -50,6 +50,9 @@ def user_wire(user):
 
 APP_AUDIENCE = "ollomi-app"
 CAPTURE_AUDIENCE = "ollomi-capture"
+# A phone can lose the answer to a refresh and only retry when it is next
+# opened. Refusing the token it still holds signed the user out.
+REFRESH_RETRY_WINDOW = timedelta(hours=24)
 
 
 def tokens(db, user, session=None):
@@ -150,7 +153,18 @@ def revoke_credentials(db, user_id, *, keep_session_id=None):
 
 def rotate(refresh):
     with transaction() as db:
-        session = db.scalar(select(Session).where(Session.refresh_hash == digest(refresh)).with_for_update())
+        presented = digest(refresh)
+        session = db.scalar(select(Session).where(Session.refresh_hash == presented).with_for_update())
+        if session:
+            session.previous_refresh_hash = presented
+            session.previous_refresh_until = now() + REFRESH_RETRY_WINDOW
+        else:
+            # A retry does not extend the window, whatever the number of losses.
+            session = db.scalar(
+                select(Session)
+                .where(Session.previous_refresh_hash == presented, Session.previous_refresh_until > now())
+                .with_for_update()
+            )
         if not session or session.revoked or aware(session.expires_at) <= now():
             raise HTTPException(401, "Session expired")
         user = db.get(User, session.user_id)
