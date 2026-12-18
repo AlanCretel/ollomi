@@ -105,6 +105,13 @@ class LocalWalSyncImpl implements LocalWalSync {
   /// Future that resolves when WALs are loaded and ready to query.
   Future<void> get walReady => _walReady.future;
 
+  /// Reads the stored recordings list into [_wals]. Null until [start].
+  ///
+  /// Every save rewrites the whole file, so a save that ran before this load
+  /// finished replaced the stored list with the few WALs known so far and every
+  /// older recording vanished from the app. Saves wait for it instead.
+  Future<void>? _storedWalsLoad;
+
   /// Accumulated conversation IDs from completed batches during an ongoing sync.
   /// Accessible so that cancel can retrieve partial results.
   SyncLocalFilesResponse? _accumulatedResponse;
@@ -156,6 +163,7 @@ class LocalWalSyncImpl implements LocalWalSync {
 
   @override
   void start() {
+    _storedWalsLoad = _loadStoredWals();
     _initializeWals();
     _chunkingTimer = Timer.periodic(const Duration(seconds: chunkSizeInSeconds + newFrameSyncDelaySeconds), (t) async {
       await _chunk();
@@ -167,9 +175,19 @@ class LocalWalSyncImpl implements LocalWalSync {
     });
   }
 
-  Future<void> _initializeWals() async {
+  Future<void> _loadStoredWals() async {
     await WalFileManager.init();
-    _wals = await WalFileManager.loadWals();
+    _mergeStoredWals(await WalFileManager.loadWals());
+  }
+
+  /// Keeps WALs that were added while the stored list was still being read.
+  void _mergeStoredWals(List<Wal> stored) {
+    final storedIds = stored.map((w) => w.id).toSet();
+    _wals = [...stored, ..._wals.where((w) => !storedIds.contains(w.id))];
+  }
+
+  Future<void> _initializeWals() async {
+    await _storedWalsLoad;
     Logger.debug("wal service start: ${_wals.length}");
 
     final missingCount = _wals.where((w) => w.status == WalStatus.miss).length;
@@ -184,7 +202,7 @@ class LocalWalSyncImpl implements LocalWalSync {
     final migratedCount = await WalFileManager.migrateLegacyLimitlessFiles(_wals);
     if (migratedCount > 0) {
       // Reload WALs after migration
-      _wals = await WalFileManager.loadWals();
+      _mergeStoredWals(await WalFileManager.loadWals());
       Logger.debug("wal service after migration: ${_wals.length}");
       DebugLogManager.logInfo('WAL migration completed', {'migratedCount': migratedCount, 'totalAfter': _wals.length});
     }
@@ -325,6 +343,8 @@ class LocalWalSyncImpl implements LocalWalSync {
   }
 
   Future _flush() async {
+    // The loop below writes back by index, so the list must not be replaced under it.
+    await _storedWalsLoad;
     Logger.debug("_flushing");
     int flushedCount = 0;
     for (var i = 0; i < _wals.length; i++) {
@@ -371,6 +391,7 @@ class LocalWalSyncImpl implements LocalWalSync {
   }
 
   Future<void> _saveWalsToFile() async {
+    await _storedWalsLoad;
     Logger.debug('Saving WALs to file');
     await WalFileManager.saveWals(_wals);
   }

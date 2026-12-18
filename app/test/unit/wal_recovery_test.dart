@@ -450,6 +450,52 @@ void main() {
     });
   });
 
+  group('stored recordings list', () {
+    test('a save racing the startup load never drops stored recordings', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      await SharedPreferencesUtil.init();
+
+      final tempDir = await Directory.systemTemp.createTemp('wal_load_race_');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/path_provider'),
+        (MethodCall methodCall) async {
+          if (methodCall.method == 'getApplicationDocumentsDirectory') return tempDir.path;
+          return null;
+        },
+      );
+      await WalFileManager.init();
+      Wal recording(int timerStart) => Wal(
+            timerStart: timerStart,
+            codec: BleAudioCodec.opus,
+            seconds: 60,
+            status: WalStatus.miss,
+            storage: WalStorage.disk,
+            filePath: 'audio_$timerStart.bin',
+          );
+      await WalFileManager.saveWals([recording(1000), recording(2000)]);
+
+      final sync = LocalWalSyncImpl(_FakeListener());
+      try {
+        sync.start();
+        // The pendant hands over a recording before the stored list is read.
+        await sync.addExternalWal(recording(3000));
+        await sync.walReady;
+
+        expect(sync.testWals.map((w) => w.timerStart), unorderedEquals([1000, 2000, 3000]));
+        final stored = await WalFileManager.loadWals();
+        expect(stored.map((w) => w.timerStart), unorderedEquals([1000, 2000, 3000]));
+      } finally {
+        await sync.stop();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/path_provider'),
+          null,
+        );
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      }
+    });
+  });
+
   group('walReady', () {
     test('completes after start is called', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
