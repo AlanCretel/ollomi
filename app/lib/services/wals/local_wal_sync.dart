@@ -192,6 +192,18 @@ class LocalWalSyncImpl implements LocalWalSync {
     // Fix any inconsistent WAL states from old implementations
     await WalFileManager.migrateInconsistentWals(_wals);
 
+    try {
+      final found = await WalFileManager.findUnlistedRecordings(_wals);
+      if (found.isNotEmpty) {
+        _wals.addAll(found);
+        await _saveWalsToFile();
+        DebugLogManager.logInfo('Listed recordings again that had lost their entry', {'count': found.length});
+      }
+    } catch (e) {
+      // The stored list is already usable; the search runs again next start.
+      Logger.error('LocalWalSync: search for unlisted recordings failed: $e');
+    }
+
     if (!_walReady.isCompleted) _walReady.complete();
     listener.onWalUpdated();
   }
