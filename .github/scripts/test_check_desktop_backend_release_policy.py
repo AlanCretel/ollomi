@@ -19,6 +19,10 @@ POLICY = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = POLICY
 SPEC.loader.exec_module(POLICY)
 
+if not POLICY.ships_release_workflows():
+    print("SKIP: this repository ships no desktop-backend release workflow")
+    raise SystemExit(0)
+
 LINEAGE_SCRIPT = Path(__file__).with_name("verify_desktop_backend_image_lineage.py")
 LINEAGE_SPEC = importlib.util.spec_from_file_location("desktop_backend_image_lineage", LINEAGE_SCRIPT)
 assert LINEAGE_SPEC and LINEAGE_SPEC.loader
