@@ -81,3 +81,37 @@ def test_admin_model_priority_drives_fallback_order(client, admin):
     assert [chain["id"], chain["fallbacks"][0]["id"]] == ids[::-1]
     assert client.put("/v1/admin/ai-profile-order", headers=admin,
                       json={"purpose": "chat", "ids": [ids[0]]}).status_code == 422
+
+
+def test_admin_interface_is_translated_into_every_language():
+    import json
+    import re
+    from html.parser import HTMLParser
+    from pathlib import Path
+
+    folder = Path(__file__).resolve().parents[1] / "admin_ui"
+    source = (folder / "i18n.js").read_text()
+    translations = json.loads(source.split("const TRANSLATIONS = ", 1)[1].split("\n};", 1)[0] + "\n}")
+    used = {json.loads(text) for text in re.findall(r'\bt\(("(?:[^"\\]|\\.)*")', (folder / "admin.js").read_text())}
+
+    class Page(HTMLParser):
+        skip, proper_nouns = False, set()
+
+        def handle_starttag(self, tag, attrs):
+            # Product names in the provider list and code samples stay as they are.
+            self.skip = tag == "code" or (tag == "option" and dict(attrs)["value"] not in {"custom", "stt", "chat"})
+            used.update(value for key, value in attrs if key == "aria-label")
+
+        def handle_endtag(self, tag):
+            self.skip = False
+
+        def handle_data(self, data):
+            if data.strip() and not self.skip and data.strip() != "Ollomi":
+                used.add(data.strip())
+
+    Page().feed((folder / "index.html").read_text())
+    assert set(translations) == {"es", "en", "fr"}
+    for language, entries in translations.items():
+        assert used - set(entries) == set(), language
+        for text, translated in entries.items():
+            assert re.findall(r"\{\w+\}", text) == re.findall(r"\{\w+\}", translated), (language, text)
