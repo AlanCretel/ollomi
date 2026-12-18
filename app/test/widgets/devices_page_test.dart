@@ -124,6 +124,23 @@ void main() {
     expect(provider.connectedTo, ['far']);
   });
 
+  testWidgets('a remembered but offline device is not shown as connected', (tester) async {
+    await SharedPreferencesUtil().btDeviceSet(near);
+
+    final provider = _StubDeviceProvider(connected: null, paired: near);
+    final capture = CaptureProvider();
+    addTearDown(provider.dispose);
+    addTearDown(capture.dispose);
+
+    await tester.pumpWidget(_app(provider, capture));
+    await tester.pump();
+
+    expect(find.text('Connected'), findsNothing);
+    await tester.tap(find.byKey(const Key('device_connect_near')));
+    await tester.pump();
+    expect(provider.connectedTo, ['near']);
+  });
+
   testWidgets('the master auto-connect switch persists', (tester) async {
     final preferences = SharedPreferencesUtil();
     await preferences.btDeviceSet(near);

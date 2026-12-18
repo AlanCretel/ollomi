@@ -36,6 +36,12 @@ import 'package:omi/widgets/confirmation_dialog.dart';
 typedef BleDiagnosticsLoader = Future<BleDeviceDiagnostics> Function(String deviceId);
 typedef FindDeviceRunner = Future<bool> Function(BtDevice device);
 
+/// Whether the native layer already holds a link to this device.
+typedef NativeLinkChecker = Future<bool> Function(String deviceId);
+
+/// Opens a known device and reports whether it ended up connected.
+typedef KnownDeviceConnector = Future<bool> Function(String deviceId);
+
 class DeviceProvider extends ChangeNotifier implements IDeviceServiceSubsciption {
   CaptureProvider? captureProvider;
   LocalRecordingsProvider? localRecordingsProvider;
@@ -56,6 +62,8 @@ class DeviceProvider extends ChangeNotifier implements IDeviceServiceSubsciption
   DateTime? _deviceSessionStartedAt;
   final BleDiagnosticsLoader _bleDiagnosticsLoader;
   final FindDeviceRunner _findDeviceRunner;
+  final NativeLinkChecker _nativeLinkChecker;
+  final KnownDeviceConnector _knownDeviceConnector;
   Future<bool>? _findDeviceRequest;
   StreamSubscription<List<int>>? _bleBatteryLevelListener;
   StreamSubscription? _bleChargingStatusListener;
@@ -98,9 +106,21 @@ class DeviceProvider extends ChangeNotifier implements IDeviceServiceSubsciption
   void Function(BtDevice device)? onDeviceConnected;
   void Function(BtDevice device, int fileCount, int totalBytes)? onOfflineDataDetected;
 
-  DeviceProvider({BleDiagnosticsLoader? bleDiagnosticsLoader, FindDeviceRunner? findDeviceRunner})
+  static Future<bool> _defaultKnownDeviceConnector(String deviceId) async {
+    final connection = await ServiceManager.instance().device.ensureConnection(deviceId, force: true);
+    return connection?.status == DeviceConnectionState.connected;
+  }
+
+  DeviceProvider({
+    BleDiagnosticsLoader? bleDiagnosticsLoader,
+    FindDeviceRunner? findDeviceRunner,
+    NativeLinkChecker? nativeLinkChecker,
+    KnownDeviceConnector? knownDeviceConnector,
+  })
       : _bleDiagnosticsLoader = bleDiagnosticsLoader ?? BleHostApi().getDeviceDiagnostics,
-        _findDeviceRunner = findDeviceRunner ?? _defaultFindDeviceRunner {
+        _findDeviceRunner = findDeviceRunner ?? _defaultFindDeviceRunner,
+        _nativeLinkChecker = nativeLinkChecker ?? BleHostApi().isPeripheralConnected,
+        _knownDeviceConnector = knownDeviceConnector ?? _defaultKnownDeviceConnector {
     ServiceManager.instance().device.subscribe(this, this);
     BleBridge.instance.pairingLostCallback = _showPairingLostDialog;
   }
@@ -472,6 +492,7 @@ class DeviceProvider extends ChangeNotifier implements IDeviceServiceSubsciption
       _discoveryTimer?.cancel();
       return;
     }
+    if (autoConnectWanted && await _adoptNativeLink()) return;
     final deviceService = ServiceManager.instance().device;
     if (deviceService.status == DeviceServiceStatus.ready) {
       try {
@@ -1096,17 +1117,35 @@ class DeviceProvider extends ChangeNotifier implements IDeviceServiceSubsciption
     return null;
   }
 
-  Future<void> _maybeAutoConnect(List<BtDevice> devices) async {
-    if (_autoConnectInFlight || _autoConnectSuppressed) return;
+  /// Takes over a link the background service kept while the app was closed.
+  /// A connected pendant stops advertising, so no scan will ever report it.
+  Future<bool> _adoptNativeLink() async {
+    final preferences = SharedPreferencesUtil();
+    for (final known in preferences.btDevices) {
+      if (known.id.isEmpty || !preferences.deviceAutoConnectFor(known.id)) continue;
+      try {
+        if (!await _nativeLinkChecker(known.id)) continue;
+      } catch (e) {
+        Logger.debug('autoConnect: native link check failed for ${known.id}: $e');
+        continue;
+      }
+      return _maybeAutoConnect([known]);
+    }
+    return false;
+  }
+
+  Future<bool> _maybeAutoConnect(List<BtDevice> devices) async {
+    if (_autoConnectInFlight || _autoConnectSuppressed) return false;
     // Never steal an active connection: a device only changes on a user tap.
-    if (isConnected || connectedDevice != null) return;
+    if (isConnected || connectedDevice != null) return false;
     final candidate = bestAutoConnectCandidate(devices);
-    if (candidate == null) return;
+    if (candidate == null) return false;
     _autoConnectInFlight = true;
     try {
-      await ServiceManager.instance().device.ensureConnection(candidate.id, force: true);
+      return await _knownDeviceConnector(candidate.id);
     } catch (e) {
       Logger.debug('autoConnect: connection attempt failed for ${candidate.id}: $e');
+      return false;
     } finally {
       _autoConnectInFlight = false;
     }

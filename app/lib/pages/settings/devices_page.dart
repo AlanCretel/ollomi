@@ -63,7 +63,7 @@ class _DevicesPageState extends State<DevicesPage> {
   }
 
   Future<void> _connect(DeviceProvider provider, BtDevice device) async {
-    if (provider.connectedDevice?.id == device.id || provider.pairedDevice?.id == device.id) return;
+    if (provider.connectedDevice?.id == device.id) return;
     final capture = context.read<CaptureProvider>();
     final oneOffActive = capture.isCaptureActive && !capture.continuousCaptureEnabled;
     if (oneOffActive) {
@@ -228,7 +228,8 @@ class _DevicesPageState extends State<DevicesPage> {
     int index,
   ) {
     final preferences = SharedPreferencesUtil();
-    final isActive = provider.connectedDevice?.id == device.id || provider.pairedDevice?.id == device.id;
+    // `pairedDevice` is only the remembered device: it stays set while offline.
+    final isActive = provider.connectedDevice?.id == device.id;
     final available = provider.isDeviceAvailable(device.id);
     final statusLabel = isActive
         ? context.l10n.connected
