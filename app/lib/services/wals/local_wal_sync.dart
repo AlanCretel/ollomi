@@ -112,6 +112,9 @@ class LocalWalSyncImpl implements LocalWalSync {
   /// older recording vanished from the app. Saves wait for it instead.
   Future<void>? _storedWalsLoad;
 
+  /// The account [_wals] was read for. Signing in or out needs another read.
+  String? _storedWalsOwner;
+
   /// Accumulated conversation IDs from completed batches during an ongoing sync.
   /// Accessible so that cancel can retrieve partial results.
   SyncLocalFilesResponse? _accumulatedResponse;
@@ -163,6 +166,7 @@ class LocalWalSyncImpl implements LocalWalSync {
 
   @override
   void start() {
+    _storedWalsOwner = Wal.currentStorageOwner;
     _storedWalsLoad = _loadStoredWals();
     _initializeWals();
     _chunkingTimer = Timer.periodic(const Duration(seconds: chunkSizeInSeconds + newFrameSyncDelaySeconds), (t) async {
@@ -178,12 +182,44 @@ class LocalWalSyncImpl implements LocalWalSync {
   Future<void> _loadStoredWals() async {
     await WalFileManager.init();
     _mergeStoredWals(await WalFileManager.loadWals());
+    try {
+      final found = await WalFileManager.findUnlistedRecordings(_wals);
+      if (found.isEmpty) return;
+      _wals = [..._wals, ...found];
+      await WalFileManager.saveWals(_wals);
+      DebugLogManager.logInfo('Listed recordings again that had lost their entry', {'count': found.length});
+    } catch (e) {
+      // The stored list is already usable; the search runs again next start.
+      Logger.error('LocalWalSync: search for unlisted recordings failed: $e');
+    }
+  }
+
+  /// Waits for the list of the account in use, reading it again after a sign-in.
+  Future<void> _ensureStoredWals() async {
+    final owner = Wal.currentStorageOwner;
+    if (_storedWalsLoad != null && owner != _storedWalsOwner) {
+      _storedWalsOwner = owner;
+      final previous = _storedWalsLoad!;
+      _storedWalsLoad = previous.then((_) => _loadStoredWals());
+      await _storedWalsLoad;
+      listener.onWalUpdated();
+      return;
+    }
+    await _storedWalsLoad;
   }
 
   /// Keeps WALs that were added while the stored list was still being read.
   void _mergeStoredWals(List<Wal> stored) {
+    final owner = Wal.currentStorageOwner;
     final storedIds = stored.map((w) => w.id).toSet();
-    _wals = [...stored, ..._wals.where((w) => !storedIds.contains(w.id))];
+    // Another account's recordings stay in its own stored list; only audio that
+    // is not on disk yet has to be kept here until it is flushed.
+    _wals = [
+      ...stored,
+      ..._wals.where(
+        (w) => !storedIds.contains(w.id) && (w.storageOwner == owner || w.storage == WalStorage.mem),
+      ),
+    ];
   }
 
   Future<void> _initializeWals() async {
@@ -343,13 +379,11 @@ class LocalWalSyncImpl implements LocalWalSync {
   }
 
   Future _flush() async {
-    // The loop below writes back by index, so the list must not be replaced under it.
-    await _storedWalsLoad;
+    await _ensureStoredWals();
     Logger.debug("_flushing");
     int flushedCount = 0;
-    for (var i = 0; i < _wals.length; i++) {
-      final wal = _wals[i];
-
+    // A copy: the list can be replaced while a file is being written.
+    for (final wal in List.of(_wals)) {
       if (wal.storage == WalStorage.mem) {
         String? filePath = await Wal.getFilePath(wal.getFileName());
         if (filePath == null) {
@@ -378,8 +412,6 @@ class LocalWalSyncImpl implements LocalWalSync {
 
         Logger.debug("_flush file ${wal.filePath}");
         flushedCount++;
-
-        _wals[i] = wal;
       }
     }
 
@@ -391,7 +423,7 @@ class LocalWalSyncImpl implements LocalWalSync {
   }
 
   Future<void> _saveWalsToFile() async {
-    await _storedWalsLoad;
+    await _ensureStoredWals();
     Logger.debug('Saving WALs to file');
     await WalFileManager.saveWals(_wals);
   }
@@ -424,6 +456,7 @@ class LocalWalSyncImpl implements LocalWalSync {
 
   @override
   Future<List<Wal>> getMissingWals() async {
+    await _ensureStoredWals();
     return _wals.where((w) => w.status == WalStatus.miss).toList();
   }
 
@@ -574,6 +607,7 @@ class LocalWalSyncImpl implements LocalWalSync {
 
   @override
   Future<List<Wal>> getAllWals() async {
+    await _ensureStoredWals();
     return List.from(_wals);
   }
 
