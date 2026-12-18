@@ -159,3 +159,27 @@ def test_segment_order_is_preserved_after_filtering(tmp_path):
     ]
     kept = filter_silent_hallucinations(segments, path, 60, vocabulary=["ElGiroscopi"])
     assert [(s["start"], s["text"]) for s in kept] == [(1, "hola"), (1, "EGIRGORSOPI")]
+
+
+def test_subtitle_credits_are_removed_even_over_loud_music(tmp_path):
+    from selfhost.stt_filter import strip_subtitle_credits
+
+    credits = [
+        "Sous-titrage ST' 501",
+        "Sous-titrage Société Radio-Canada",
+        "Sous-titres réalisés par la communauté d'Amara.org",
+        "Sous-titrage...",
+        "Subtitles by the Amara.org community",
+    ]
+    assert strip_subtitle_credits([{"text": text} for text in credits]) == []
+    # The public filter applies it without needing the audio at all.
+    assert filter_silent_hallucinations([{"text": credits[0]}], tmp_path / "absent.wav", 60) == []
+
+
+def test_real_speech_about_or_around_subtitles_survives():
+    from selfhost.stt_filter import strip_subtitle_credits
+
+    real = [{"text": "Le sous-titrage est à refaire."}, {"text": "Sous la table."}, {"text": "Sous"}]
+    assert strip_subtitle_credits(real) == real
+    mixed = [{"text": "On part demain. Sous-titrage Société Radio-Canada", "start": 1}]
+    assert strip_subtitle_credits(mixed) == [{"text": "On part demain.", "start": 1}]

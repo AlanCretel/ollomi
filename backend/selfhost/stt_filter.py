@@ -14,6 +14,7 @@ speech (`no_speech_prob`) or the window is quiet.
 
 A segment is dropped only when a positive signal says it is not speech:
 
+* it is a broadcast subtitle credit, whatever the volume,
 * its `no_speech_prob` is at/above [NO_SPEECH_PROB_DROP],
 * its normalized text is one of the known silence artefacts and the audio it
   spans is below the configured RMS threshold,
@@ -31,6 +32,7 @@ they can be unit-tested directly.
 from __future__ import annotations
 
 import audioop
+import re
 import wave
 from difflib import SequenceMatcher
 from typing import Mapping, Sequence
@@ -69,6 +71,18 @@ HALLUCINATION_PHRASES = frozenset(
     }
 )
 
+# Subtitle credits Whisper learned from broadcast captions ("Sous-titrage
+# Société Radio-Canada", "Sous-titres réalisés par la communauté d'Amara.org").
+# Music and noise trigger them at full volume, so energy cannot tell them apart;
+# the wording can: a credit opens with a subtitle word and contains nothing but
+# credit words. "Le sous-titrage est à refaire" does not match.
+_CREDIT_OPENERS = frozenset({"sous", "soustitrage", "soustitres", "subtitles", "subtitulos", "subtítols", "subtítulos"})
+_CREDIT_WORDS = _CREDIT_OPENERS | frozenset(
+    "titrage titres titre st fr 501 mfp société radio canada réalisés réalisé réalisées par la le les l de des du d "
+    "communauté amara org by the community realizados por comunidad realitzats per comunitat".split()
+)
+_SENTENCE = re.compile(r"(?<=[.!?…])\s+")
+
 _PUNCTUATION = ".,!?…:;\"'«»“”‘’"
 
 # Single tokens that, when they are the entire (possibly repeated) segment, are
@@ -104,6 +118,27 @@ def is_hallucination(text: str) -> bool:
         return True
     words = normalized.split()
     return bool(words) and all(word in _ARTEFACT_TOKENS for word in words)
+
+
+def is_subtitle_credit(text: str) -> bool:
+    words = re.findall(r"\w+", text.lower())
+    if not words or words[0] not in _CREDIT_OPENERS or words == ["sous"]:
+        return False
+    return all(word in _CREDIT_WORDS for word in words)
+
+
+def strip_subtitle_credits(segments: Sequence[Mapping]) -> list[Mapping]:
+    """Remove credit sentences, keeping any real speech around them."""
+    kept: list[Mapping] = []
+    for segment in segments:
+        text = str(segment.get("text", ""))
+        sentences = _SENTENCE.split(text.strip())
+        spoken = [sentence for sentence in sentences if not is_subtitle_credit(sentence)]
+        if len(spoken) == len(sentences):
+            kept.append(segment)
+        elif spoken:
+            kept.append({**segment, "text": " ".join(spoken)})
+    return kept
 
 
 def is_vocabulary_echo(text: str, vocabulary: Sequence[str]) -> bool:
@@ -166,8 +201,9 @@ def filter_silent_hallucinations(
     vocabulary: Sequence[str] = (),
 ) -> list[Mapping]:
     """Return `segments` without silence artefacts masked by quiet audio."""
+    segments = strip_subtitle_credits(segments)
     if not segments:
-        return list(segments)
+        return segments
     verdicts: list[bool] = []
     energy_checked: list[int] = []
     for index, segment in enumerate(segments):
