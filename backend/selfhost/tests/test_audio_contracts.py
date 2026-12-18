@@ -755,7 +755,8 @@ def test_capture_token_outlives_the_access_token_but_only_opens_the_socket(clien
     from selfhost.config import settings
 
     # Already expired: the state of a phone whose app was closed for a while.
-    monkeypatch.setattr(settings(), "access_minutes", -1)
+    monkeypatch.setenv("OLLOMI_ACCESS_MINUTES", "-1")
+    settings.cache_clear()
     session = client.post("/v1/auth/login", json={"email": "admin@test.local", "password": "admin-password-123"}).json()
     expired = {"Authorization": "Bearer " + session["access_token"]}
     capture = {"Authorization": "Bearer " + session["capture_token"]}
