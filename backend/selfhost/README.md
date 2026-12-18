@@ -30,6 +30,12 @@ Data modifications and durable work admission share a PostgreSQL transaction. Ce
 
 `GET /v1/users/private-cloud-sync` returns the authenticated user's global audio-retention preference and `POST /v1/users/private-cloud-sync?value=<bool>` changes it. New audio jobs snapshot that choice as `retain_audio`, regardless of whether they came from live capture, phone audio, an SD/WAL sync or an import. The default is `false`: after successful processing, Ollomi keeps the conversation and transcript but queues deletion of the source audio. Failed jobs keep the original for retry, and legacy jobs without the field keep their audio. Preference changes never retroactively delete older recordings.
 
+Login and refresh also return a `capture_token`. It lasts as long as the session, opens `/v4/listen` only and is refused by every other route. The Android service uses it to keep streaming a pendant while the app is closed, when nothing can refresh the 15-minute access token. Signing out or revoking the session disables it at once.
+
+`POST /v2/voice-message/transcribe` turns audio dictated in the chat into text (`{"transcript": …}`) and stores nothing.
+
+A conversation in which the summary model finds nothing worth reading again (songs, television, isolated words) and from which no fact was extracted is marked `discarded`. It is hidden from the main list, never deleted; the app shows it with *Show discarded conversations*. Files imported by hand and starred conversations are never hidden.
+
 After `last_memory`, `/v4/listen` emits additive `service_status` events. Their public contract is `ready`, `audio_received`, `transcribing`, `no_speech`, `live_stt_unavailable` or `transcription_delayed`, always with `source`; `audio_received` also includes a normalized `audio_level` in the range 0–1. Provider errors are deliberately not exposed. Old clients can ignore these events and continue receiving transcript segment arrays and the final processing event.
 
 After each transcript, the selected chat profile returns a structured extraction. Ollomi persists task, memory, goal, decision and calendar-event records with provenance from their source conversation. It stores a deadline only when the model returned an ISO-8601 instant with a timezone; ambiguous wording is retained as `due_text` or `date_text` for review. Events are therefore ready for a future CalDAV `VEVENT` exporter, while the current CalDAV export is deliberately limited to explicit task `VTODO` exports.

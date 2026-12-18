@@ -1,9 +1,11 @@
 import asyncio
 import json
+import logging
 import mimetypes
 import shutil
 import os
 import subprocess
+import tempfile
 import time
 import wave
 from pathlib import Path
@@ -30,6 +32,7 @@ from selfhost.security import authenticate, current_user
 from selfhost.stt_filter import filter_silent_hallucinations
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def storage_path(uid, file_id):
@@ -577,11 +580,61 @@ def transcribe_file(profile, path, language="auto", diarize=True, vocabulary=Non
     ]
 
 
+VOICE_MESSAGE_MAX_BYTES = 64 * 1024 * 1024
+
+
+@router.post("/v2/voice-message/transcribe")
+async def transcribe_voice_message(
+    files: list[UploadFile] = File(...),
+    language: str = Form("auto"),
+    user=Depends(current_user),
+):
+    """Turn dictated chat audio into text. Nothing is stored: no conversation, no file."""
+    requested = language.strip()
+    if requested.lower() in {"", "auto", "multi"}:
+        requested = ((user.preferences or {}).get("language") or "").strip()
+    spoken = requested.split("-")[0].lower()
+    spoken = "auto" if spoken in {"", "auto", "multi"} else spoken
+    vocabulary = (user.preferences or {}).get("vocabulary") or []
+
+    def stt_profile():
+        with transaction() as db:
+            return selected_profile(db, user.id, "stt")
+
+    def transcribe(profile, path):
+        try:
+            probe_audio(path)
+        except (ValueError, subprocess.SubprocessError):
+            raise HTTPException(422, "Invalid audio file") from None
+        segments = transcribe_file(profile, path, language=spoken, diarize=False, vocabulary=vocabulary)
+        return " ".join(segment["text"].strip() for segment in segments)
+
+    profile = await run_in_threadpool(stt_profile)
+    texts, size = [], 0
+    with tempfile.TemporaryDirectory(prefix="voice-", dir=settings().data_dir) as temporary:
+        for index, upload in enumerate(files):
+            path = Path(temporary) / f"{index}.wav"
+            with path.open("wb") as output:
+                while chunk := await upload.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > VOICE_MESSAGE_MAX_BYTES:
+                        raise HTTPException(413, "Voice message is too large")
+                    await run_in_threadpool(output.write, chunk)
+            try:
+                texts.append(await run_in_threadpool(transcribe, profile, path))
+            except HTTPException:
+                raise
+            except Exception as error:
+                logger.warning("Voice message transcription failed (%s)", type(error).__name__)
+                raise HTTPException(502, "Transcription provider unavailable") from None
+    return {"transcript": " ".join(text for text in texts if text), "language": spoken}
+
+
 @router.websocket("/v4/listen")
 async def listen(socket: WebSocket):
     token = socket.headers.get("authorization", "").removeprefix("Bearer ")
     try:
-        user = await run_in_threadpool(authenticate, token)
+        user = await run_in_threadpool(lambda: authenticate(token, capture=True))
     except HTTPException:
         await socket.close(code=4401)
         return

@@ -616,7 +616,6 @@ def test_manual_split_finishes_first_conversation_and_continues(client, admin, m
         assert first.data["status"] == "processing"
 
 
-
 def _pcm16_frames(value):
     import struct
 
@@ -750,3 +749,65 @@ def test_app_speaker_assignment_survives(client, admin):
     assert assign(assign_type="person_id", value=None) == (200, None, False)
     assert assign(person_id=person) == (200, person, False)
     assert assign(assign_type="unknown", value="x")[0] == 422
+
+
+def test_capture_token_outlives_the_access_token_but_only_opens_the_socket(client, monkeypatch):
+    from selfhost.config import settings
+
+    # Already expired: the state of a phone whose app was closed for a while.
+    monkeypatch.setattr(settings(), "access_minutes", -1)
+    session = client.post("/v1/auth/login", json={"email": "admin@test.local", "password": "admin-password-123"}).json()
+    expired = {"Authorization": "Bearer " + session["access_token"]}
+    capture = {"Authorization": "Bearer " + session["capture_token"]}
+    path = "/v4/listen?codec=pcm16&sample_rate=16000&source=omi"
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(path, headers=expired):
+            pass
+    with client.websocket_connect(path, headers=capture) as socket:
+        assert socket.receive_json()["type"] == "last_memory"
+
+    assert client.get("/v1/conversations", headers=capture).status_code == 401
+
+    client.post("/v1/auth/logout", json={"refresh_token": session["refresh_token"]})
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(path, headers=capture):
+            pass
+
+
+def _voice_wav(tmp_path):
+    path = tmp_path / "voice.wav"
+    with wave.open(str(path), "wb") as clip:
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(16000)
+        clip.writeframes(b"\x00\x10" * 16000)
+    return path.read_bytes()
+
+
+def test_voice_message_is_transcribed_without_creating_a_conversation(client, admin, monkeypatch, tmp_path):
+    from selfhost import audio
+
+    monkeypatch.setattr(audio, "probe_audio", lambda path: 1.0)
+    monkeypatch.setattr(audio, "transcribe_file", lambda *args, **kwargs: [{"text": " Bonjour "}, {"text": "Alan"}])
+    files = [("files", ("voice.wav", _voice_wav(tmp_path), "audio/wav"))]
+
+    response = client.post("/v2/voice-message/transcribe", headers=admin, files=files)
+    assert response.status_code == 200
+    assert response.json()["transcript"] == "Bonjour Alan"
+    assert client.get("/v1/conversations", headers=admin).json() == []
+    assert client.post("/v2/voice-message/transcribe", files=files).status_code == 401
+
+
+def test_voice_message_reports_an_unavailable_provider(client, admin, monkeypatch, tmp_path):
+    from selfhost import audio
+
+    def unavailable(*args, **kwargs):
+        raise OSError("provider secret detail")
+
+    monkeypatch.setattr(audio, "probe_audio", lambda path: 1.0)
+    monkeypatch.setattr(audio, "transcribe_file", unavailable)
+    files = [("files", ("voice.wav", _voice_wav(tmp_path), "audio/wav"))]
+    response = client.post("/v2/voice-message/transcribe", headers=admin, files=files)
+    assert response.status_code == 502
+    assert "secret" not in response.text
