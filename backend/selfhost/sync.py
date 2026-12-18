@@ -7,6 +7,7 @@ import struct
 import subprocess
 import tempfile
 import wave
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -17,10 +18,26 @@ from starlette.concurrency import run_in_threadpool
 
 from selfhost.audio import enqueue_audio, job_wire, storage_path
 from selfhost.config import settings
-from selfhost.db import Job, Record, ident, owned, transaction
+from selfhost.db import Job, Record, ident, now, owned, transaction
 from selfhost.security import current_user
 
 router = APIRouter()
+# A device whose clock was never set reports dates near the epoch.
+EARLIEST_CAPTURE = datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+
+def capture_time(name):
+    """Read the capture start a client puts last in a WAL name (`…_<epoch>.bin`).
+
+    Seconds, or milliseconds for some devices. Returns None when the name has no
+    believable time, so the caller falls back to the arrival time.
+    """
+    match = re.search(r"_(\d{13}|\d{10})\.bin$", name)
+    if not match:
+        return None
+    value = int(match.group(1))
+    captured = datetime.fromtimestamp(value / 1000 if len(match.group(1)) == 13 else value, timezone.utc)
+    return captured if EARLIEST_CAPTURE <= captured <= now() + timedelta(minutes=5) else None
 
 
 def decode_bin(source, destination, filename):
@@ -75,7 +92,6 @@ def decode_bin(source, destination, filename):
 @router.post("/v2/sync-capture-manifest")
 def manifest(body: dict, user=Depends(current_user)):
     from datetime import timedelta
-    from selfhost.db import now
 
     with transaction() as db:
         owned(db, user.id, body.get("conversation_id"), "conversation")
@@ -95,11 +111,21 @@ def accept_files(uid, paths, names, receipt, conversation_id, language="auto"):
         previous = db.get(Record, receipt_id)
         if previous:
             return db.get(Job, previous.data["job_id"]).id
+        if conversation_id and db.get(Record, conversation_id) is None:
+            # The live conversation was deleted before its offline part arrived.
+            # Refusing it made the app retry forever; keep the audio instead.
+            conversation_id = None
         if conversation_id:
             existing = owned(db, uid, conversation_id, "conversation")
             # A stamped conversation already carries the language its live
             # segment was captured with; keep every part on the same language.
             language = (existing.data or {}).get("language") or language
+    # Clients send the newest recording first; a conversation must play forward.
+    captures = [capture_time(name) for name in names]
+    captured_at = min((value for value in captures if value), default=None)
+    if all(captures):
+        ordered = sorted(zip(captures, names, paths), key=lambda item: item[:2])
+        names, paths = [item[1] for item in ordered], [item[2] for item in ordered]
     file_id = ident()
     destination = storage_path(uid, file_id)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -152,6 +178,7 @@ def accept_files(uid, paths, names, receipt, conversation_id, language="auto"):
             conversation_id=conversation_id,
             receipt_id=receipt_id,
             file_count=len(paths),
+            captured_at=captured_at,
         )["job_id"]
     except IntegrityError:
         destination.unlink(missing_ok=True)

@@ -217,3 +217,72 @@ def test_deepgram_vocabulary_becomes_keywords(tmp_path, monkeypatch):
     audio.transcribe_file(profile, path, vocabulary=["Ollomi"])
 
     assert calls[0][1]["params"]["keywords"] == ["Ollomi"]
+
+
+def test_whisperx_adapter_uses_native_endpoint_and_keeps_speakers(tmp_path, monkeypatch):
+    import pytest
+
+    from selfhost import audio
+
+    calls, payload = [], {
+        "segments": [
+            {"start": 0.0, "end": 0.8, "text": " Bonjour", "speaker": "SPEAKER_00"},
+            {"start": 0.9, "end": 1.5, "text": " Salut", "speaker": "SPEAKER_01"},
+        ]
+    }
+
+    class Client:
+        def post(self, endpoint, **kwargs):
+            calls.append((endpoint, kwargs["params"], list(kwargs["files"])))
+            return Response(payload)
+
+    monkeypatch.setattr(audio, "provider_client", lambda *args, **kwargs: nullcontext(Client()))
+    monkeypatch.setattr(audio, "filter_silent_hallucinations", lambda segments, *args, **kwargs: segments)
+    path = tmp_path / "audio.wav"
+    path.write_bytes(b"not-used-by-the-fake")
+    profile = {
+        "purpose": "stt",
+        "model": "large-v3-turbo",
+        "capabilities": {"provider": "whisperx", "options": {"max_speakers": 2}},
+    }
+
+    result = audio.transcribe_file(profile, path, language="fr")
+    assert [(row["text"], row["speaker"]) for row in result] == [("Bonjour", "SPEAKER_00"), ("Salut", "SPEAKER_01")]
+    endpoint, params, files = calls[0]
+    assert endpoint == "asr" and files == ["audio_file"]
+    assert params["diarize"] == "true" and params["language"] == "fr" and params["max_speakers"] == 2
+
+    payload.clear()
+    with pytest.raises(ValueError, match="no segments"):
+        audio.transcribe_file(profile, path)
+
+
+def test_stt_timeout_is_configurable_and_bounded_by_the_job_lease(tmp_path, monkeypatch):
+    import pytest
+
+    from selfhost import audio
+    from selfhost.config import settings
+
+    monkeypatch.setenv("OLLOMI_STT_TIMEOUT_SECONDS", "800")
+    monkeypatch.setenv("OLLOMI_DATA_DIR", str(tmp_path / "data"))
+    settings.cache_clear()
+    timeouts = []
+
+    class Client:
+        def post(self, endpoint, **kwargs):
+            return Response({"text": "hola", "segments": []})
+
+    def provider_client(candidate, timeout):
+        timeouts.append(timeout)
+        return nullcontext(Client())
+
+    monkeypatch.setattr(audio, "provider_client", provider_client)
+    monkeypatch.setattr(audio, "filter_silent_hallucinations", lambda segments, *args, **kwargs: segments)
+    path = tmp_path / "audio.wav"
+    path.write_bytes(b"not-used-by-the-fake")
+    audio.transcribe_file({"purpose": "stt", "model": "small", "capabilities": {}}, path)
+    assert timeouts == [800]
+    with pytest.raises(ValueError, match="STT_TIMEOUT"):
+        settings().model_copy(update={"stt_timeout_seconds": 900}).validate_runtime()
+    monkeypatch.undo()
+    settings.cache_clear()

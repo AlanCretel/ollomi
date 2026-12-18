@@ -615,3 +615,138 @@ def test_manual_split_finishes_first_conversation_and_continues(client, admin, m
         assert first is not None and second is not None
         assert first.data["status"] == "processing"
 
+
+
+def _pcm16_frames(value):
+    import struct
+
+    frame = struct.pack("<160h", *([value] * 160))
+    return (struct.pack("<I", len(frame)) + frame) * 100
+
+
+def _sync(client, headers, *uploads, params=None):
+    return client.post(
+        "/v2/sync-local-files",
+        headers=headers,
+        params=params,
+        files=[("files", (name, content, "application/octet-stream")) for name, content in uploads],
+    )
+
+
+def test_capture_time_reads_seconds_and_milliseconds_and_rejects_bad_clocks():
+    from selfhost.sync import capture_time
+
+    assert capture_time("audio_omi_opus_16000_1_fs160_1737000000.bin").isoformat() == "2025-01-16T04:00:00+00:00"
+    assert capture_time("audio_limitless_opus_16000_1_fs320_r7_1737000000000.bin").year == 2025
+    assert capture_time("audio_omi_opus_16000_1_fs160_86400.bin") is None
+    assert capture_time("audio_omi_opus_16000_1_fs160_0000086400.bin") is None
+    assert capture_time("audio_omi_opus_16000_1_fs160_9999999999.bin") is None
+
+
+def test_offline_upload_keeps_capture_time_and_plays_forward(client, admin):
+    import wave
+
+    from selfhost.audio import storage_path
+    from selfhost.db import Record, transaction
+
+    # The app uploads the newest recording first.
+    response = _sync(
+        client,
+        admin,
+        ("audio_omi_pcm16_16000_1_fs160_1737000060.bin", _pcm16_frames(2000)),
+        ("audio_omi_pcm16_16000_1_fs160_1737000000.bin", _pcm16_frames(1000)),
+    )
+    assert response.status_code == 202
+    row = client.get("/v1/conversations", headers=admin).json()[0]
+    assert row["created_at"].startswith("2025-01-16T04:00:00")
+    assert row["started_at"].startswith("2025-01-16T04:00:00")
+    with transaction() as db:
+        owner = db.get(Record, row["id"]).user_id
+    with wave.open(str(storage_path(owner, row["file_ids"][0])), "rb") as audio:
+        first = audio.readframes(1)
+        audio.setpos(audio.getnframes() - 1)
+        last = audio.readframes(1)
+    assert int.from_bytes(first, "little") == 1000
+    assert int.from_bytes(last, "little") == 2000
+
+
+def test_finished_offline_recording_ends_with_its_audio():
+    from selfhost.worker import finished_at
+
+    data = {
+        "started_at": "2025-01-16T04:00:00+00:00",
+        "received_at": "2025-01-18T09:00:00+00:00",
+        "audio_files": [{"duration": 60.0}, {"duration": 30.0}],
+    }
+    assert finished_at(data) == "2025-01-16T04:01:30+00:00"
+
+
+def test_retention_counts_from_arrival_of_an_old_recording(client, admin, monkeypatch):
+    from datetime import timedelta
+
+    from selfhost import worker
+    from selfhost.config import settings
+    from selfhost.db import Record, now, transaction
+
+    monkeypatch.setenv("OLLOMI_AUDIO_RETENTION_DAYS", "7")
+    settings.cache_clear()
+    _sync(client, admin, ("audio_omi_pcm16_16000_1_fs160_1737000000.bin", _pcm16_frames(1000)))
+    conversation_id = client.get("/v1/conversations", headers=admin).json()[0]["id"]
+    with transaction() as db:
+        row = db.get(Record, conversation_id)
+        row.data = {**row.data, "status": "completed"}
+        for job in db.query(worker.Job).all():
+            job.status = "completed"
+    worker.retention()
+    with transaction() as db:
+        row = db.get(Record, conversation_id)
+        assert row.data["file_ids"]
+        row.data = {**row.data, "received_at": (now() - timedelta(days=8)).isoformat()}
+    worker.retention()
+    with transaction() as db:
+        assert db.get(Record, conversation_id).data["file_ids"] == []
+
+
+def test_offline_part_of_a_deleted_conversation_becomes_a_new_one(client, admin, other):
+    from selfhost.db import Record, User, transaction
+
+    upload = ("audio_omi_pcm16_16000_1_fs160_1737000000.bin", _pcm16_frames(1000))
+    gone = "00000000-0000-0000-0000-0000000000de"
+    assert _sync(client, admin, upload, params={"conversation_id": gone}).status_code == 202
+    assert len(client.get("/v1/conversations", headers=admin).json()) == 1
+
+    # Someone else's conversation exists, so it must still be refused.
+    foreign = "00000000-0000-0000-0000-0000000000df"
+    with transaction() as db:
+        owner = db.query(User).filter(User.email == "admin@test.local").one()
+        db.add(Record(id=foreign, user_id=owner.id, kind="conversation", data={}))
+    assert _sync(client, other, upload, params={"conversation_id": foreign}).status_code == 404
+
+
+def test_app_speaker_assignment_survives(client, admin):
+    from selfhost.db import Record, User, transaction
+
+    created = client.post(
+        "/v1/conversations",
+        headers=admin,
+        json={"transcript_segments": [{"id": "s1", "text": "bonjour", "start": 0, "end": 1}]},
+    ).json()["conversation"]["id"]
+    person = "00000000-0000-0000-0000-0000000000aa"
+    with transaction() as db:
+        owner = db.query(User).filter(User.email == "admin@test.local").one()
+        db.add(Record(id=person, user_id=owner.id, kind="person", data={"name": "Ana"}))
+
+    def assign(**body):
+        response = client.patch(
+            f"/v1/conversations/{created}/segments/assign-bulk",
+            headers=admin,
+            json={"segment_ids": ["s1"], **body},
+        )
+        segment = client.get(f"/v1/conversations/{created}", headers=admin).json()["transcript_segments"][0]
+        return response.status_code, segment.get("person_id"), segment.get("is_user")
+
+    assert assign(assign_type="person_id", value=person) == (200, person, False)
+    assert assign(assign_type="is_user", value="true") == (200, None, True)
+    assert assign(assign_type="person_id", value=None) == (200, None, False)
+    assert assign(person_id=person) == (200, person, False)
+    assert assign(assign_type="unknown", value="x")[0] == 422

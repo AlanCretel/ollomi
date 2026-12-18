@@ -94,3 +94,35 @@ def test_finish_conversation_persists_export_ready_records(client, admin, monkey
     assert {"task", "memory", "goal", "calendar_event", "decision"} <= kinds
     assert task.data["due_at"] == "2026-10-01T10:00:00+02:00"
     assert conversation.data["structured"]["events"][0]["title"] == "Reunión"
+
+
+def test_summary_follows_the_user_language_not_the_prompt_language(monkeypatch):
+    import json
+
+    from selfhost import worker
+
+    prompts = []
+
+    def fake_completion(profile, messages, **kwargs):
+        prompts.append(messages[0]["content"])
+        return {"content": json.dumps({"overview": "Résumé"})}
+
+    monkeypatch.setattr(worker, "completion", fake_completion)
+    segments = [{"speaker": "SPEAKER_0", "text": "Bonjour"}]
+    context = {"reference_time": "2026-12-18T10:00:00+00:00", "time_zone": "Europe/Paris"}
+
+    result = worker.enrichment({}, segments, language="fr-FR", **context)
+    assert "in French" in prompts[-1]
+    assert result["title"] == "Conversation"
+    worker.enrichment({}, segments, language="auto", **context)
+    assert "same language as the transcript" in prompts[-1]
+    assert worker.enrichment({}, [], language="fr", **context)["title"] == "Aucune voix détectée"
+
+
+def test_every_label_exists_in_every_language():
+    from selfhost.localization import LABELS, label
+
+    assert all(set(values) == set(LABELS["es"]) for values in LABELS.values())
+    assert label("new_conversation", "auto") == "Nueva conversación"
+    assert label("new_conversation", "fr_FR") == "Nouvelle conversation"
+    assert label("new_conversation", "de") == "New conversation"

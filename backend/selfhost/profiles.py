@@ -29,6 +29,7 @@ PROVIDER_DEFAULTS = {
     "cohere": ("https://api.cohere.com/v2", True),
     "ollama": (None, False),
     "whisper": (None, False),
+    "whisperx": (None, False),
     "custom": (None, False),
 }
 PROVIDER_PURPOSES = {
@@ -43,6 +44,7 @@ PROVIDER_PURPOSES = {
     "cohere": {"embedding"},
     "ollama": {"chat", "embedding"},
     "whisper": {"stt"},
+    "whisperx": {"stt"},
     "custom": set(PURPOSES),
 }
 logger = logging.getLogger(__name__)

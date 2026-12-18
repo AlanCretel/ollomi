@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     # Windows at or below this RMS (16-bit PCM) are treated as silence when
     # deciding whether an STT segment is a Whisper-style silence artefact.
     stt_silence_rms: int = 60
+    # How long one transcription request may take. Must stay under the job
+    # lease: past it, another worker would pick the same recording up.
+    stt_timeout_seconds: int = 600
     ollama_url: str = "http://ollama:11434/v1"
     seed_local_whisper: bool = True
     seed_local_ollama: bool = True
@@ -101,6 +104,8 @@ class Settings(BaseSettings):
             raise ValueError("OLLOMI_SECRET_KEY must contain at least 32 characters")
         if not 0 <= self.stt_silence_rms <= 32768:
             raise ValueError("OLLOMI_STT_SILENCE_RMS must be between 0 and 32768")
+        if not 30 <= self.stt_timeout_seconds < self.job_lease_seconds:
+            raise ValueError("OLLOMI_STT_TIMEOUT_SECONDS must be at least 30 and below OLLOMI_JOB_LEASE_SECONDS")
         if not 1 <= self.job_retry_attempts <= 10:
             raise ValueError("OLLOMI_JOB_RETRY_ATTEMPTS must be between 1 and 10")
         self.data_dir.mkdir(parents=True, exist_ok=True)
