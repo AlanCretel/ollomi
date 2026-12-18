@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
-from selfhost.audio import enqueue_audio, job_wire, storage_path
+from selfhost.audio import conversation_chain, enqueue_audio, job_wire, storage_path
 from selfhost.config import settings
 from selfhost.db import Job, Record, ident, now, owned, transaction
 from selfhost.security import current_user
@@ -105,68 +105,120 @@ def manifest(body: dict, user=Depends(current_user)):
     return {"manifest": jwt.encode(claims, settings().secret_key.get_secret_value(), algorithm="HS256")}
 
 
+def to_wav(source, name, directory, index):
+    """Decode one WAL to 16 kHz mono and return its path."""
+    decoded, normalized = directory / f"{index}.wav", directory / f"{index}-16k.wav"
+    decode_bin(source, decoded, name)
+    command = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(decoded)]
+    command += ["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(normalized)]
+    subprocess.run(command, check=True, capture_output=True, timeout=600)
+    return normalized
+
+
+def separate(parts, gap):
+    """Group recordings so that a pause longer than `gap` starts another group.
+
+    `parts` are `(start, end, path)` in play order. Without a believable time for
+    every part nothing can be told apart, and they stay together.
+    """
+    groups = []
+    for part in parts:
+        previous = groups[-1][-1] if groups else None
+        if previous and not (gap and part[0] and previous[1] and part[0] - previous[1] > gap):
+            groups[-1].append(part)
+        else:
+            groups.append([part])
+    return groups
+
+
+def conversation_for(db, uid, conversation_id, start, end, gap):
+    """The conversation of a capture that these recordings were made during, if any."""
+    if not conversation_id or db.get(Record, conversation_id) is None:
+        # The live conversation was deleted before its offline part arrived.
+        # Refusing it made the app retry forever; keep the audio instead.
+        return None
+    for row in conversation_chain(db, uid, conversation_id):
+        first, last = row.data.get("started_at"), row.data.get("last_audio_at")
+        if not (gap and start and first and last):
+            return row
+        if start - gap <= datetime.fromisoformat(last) and end + gap >= datetime.fromisoformat(first):
+            return row
+    return None
+
+
 def accept_files(uid, paths, names, receipt, conversation_id, language="auto"):
-    receipt_id = str(uuid5(NAMESPACE_URL, f"ollomi:sync:{uid}:{receipt}"))
+    """Store one upload and return the job that stands for all of it.
+
+    The app batches whatever is pending, so one upload can hold recordings made
+    hours apart. Each stretch becomes its own conversation and job; the returned
+    job lists the others.
+    """
+
+    def receipt_id(index):
+        suffix = f":{index}" if index else ""
+        return str(uuid5(NAMESPACE_URL, f"ollomi:sync:{uid}:{receipt}{suffix}"))
+
+    def accepted(index):
+        with transaction() as db:
+            previous = db.get(Record, receipt_id(index))
+            return previous.data["job_id"] if previous else None
+
+    if job_id := accepted(0):
+        return job_id
     with transaction() as db:
-        previous = db.get(Record, receipt_id)
-        if previous:
-            return db.get(Job, previous.data["job_id"]).id
-        if conversation_id and db.get(Record, conversation_id) is None:
-            # The live conversation was deleted before its offline part arrived.
-            # Refusing it made the app retry forever; keep the audio instead.
-            conversation_id = None
-        if conversation_id:
-            existing = owned(db, uid, conversation_id, "conversation")
+        if conversation_id and db.get(Record, conversation_id) is not None:
+            owned(db, uid, conversation_id, "conversation")
+    gap = timedelta(minutes=settings().conversation_gap_minutes)
+    # Clients send the newest recording first; a conversation must play forward.
+    captures = [capture_time(name) for name in names]
+    recordings = list(zip(captures, names, paths))
+    if all(captures):
+        recordings.sort(key=lambda item: item[:2])
+    with tempfile.TemporaryDirectory(dir=settings().data_dir) as temporary:
+        parts, samples = [], 0
+        for index, (start, name, path) in enumerate(recordings):
+            normalized = to_wav(path, name, Path(temporary), index)
+            with wave.open(str(normalized), "rb") as audio:
+                frames = audio.getnframes()
+            samples += frames
+            if samples > 16000 * settings().max_audio_seconds:
+                raise HTTPException(413, "Batch exceeds maximum duration")
+            known = all(captures)
+            end = start + timedelta(seconds=frames / 16000) if known else None
+            parts.append((start if known else None, end, normalized))
+        groups = separate(parts, gap)
+        siblings = []
+        # The first group carries the receipt of the whole upload, so it goes
+        # last: a retry after a crash finds the others by their own receipts.
+        for index in reversed(range(len(groups))):
+            job_id = accepted(index) or store_group(
+                uid, groups[index], receipt_id(index), conversation_id, language, gap, siblings if index == 0 else None
+            )
+            siblings.insert(0, job_id)
+        return siblings[0]
+
+
+def store_group(uid, group, receipt_id, conversation_id, language, gap, siblings):
+    start, end = group[0][0], group[-1][1]
+    with transaction() as db:
+        existing = conversation_for(db, uid, conversation_id, start, end, gap)
+        target = existing.id if existing else None
+        if existing:
             # A stamped conversation already carries the language its live
             # segment was captured with; keep every part on the same language.
             language = (existing.data or {}).get("language") or language
-    # Clients send the newest recording first; a conversation must play forward.
-    captures = [capture_time(name) for name in names]
-    captured_at = min((value for value in captures if value), default=None)
-    if all(captures):
-        ordered = sorted(zip(captures, names, paths), key=lambda item: item[:2])
-        names, paths = [item[1] for item in ordered], [item[2] for item in ordered]
+    captured_at = start or min((time for time, _, _ in group if time), default=None)
     file_id = ident()
     destination = storage_path(uid, file_id)
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with (
-            tempfile.TemporaryDirectory(dir=settings().data_dir) as temporary,
-            wave.open(str(destination), "wb") as combined,
-        ):
+        with wave.open(str(destination), "wb") as combined:
             combined.setnchannels(1)
             combined.setsampwidth(2)
             combined.setframerate(16000)
-            samples = 0
-            for index, (path, name) in enumerate(zip(paths, names)):
-                decoded = Path(temporary) / f"{index}.wav"
-                normalized = Path(temporary) / f"{index}-16k.wav"
-                decode_bin(path, decoded, name)
-                subprocess.run(
-                    [
-                        "ffmpeg",
-                        "-nostdin",
-                        "-v",
-                        "error",
-                        "-i",
-                        str(decoded),
-                        "-ar",
-                        "16000",
-                        "-ac",
-                        "1",
-                        "-c:a",
-                        "pcm_s16le",
-                        str(normalized),
-                    ],
-                    check=True,
-                    capture_output=True,
-                    timeout=600,
-                )
-                with wave.open(str(normalized), "rb") as source:
+            for _, _, path in group:
+                with wave.open(str(path), "rb") as source:
                     while chunk := source.readframes(16000 * 30):
-                        samples += len(chunk) // 2
-                        if samples > 16000 * settings().max_audio_seconds:
-                            raise HTTPException(413, "Batch exceeds maximum duration")
                         combined.writeframes(chunk)
         with destination.open("rb") as durable:
             os.fsync(durable.fileno())
@@ -175,16 +227,17 @@ def accept_files(uid, paths, names, receipt, conversation_id, language="auto"):
             file_id,
             "omi-recording.wav",
             language,
-            conversation_id=conversation_id,
+            conversation_id=target,
             receipt_id=receipt_id,
-            file_count=len(paths),
+            file_count=len(group),
             captured_at=captured_at,
+            captured_until=end,
+            sibling_jobs=siblings,
         )["job_id"]
     except IntegrityError:
         destination.unlink(missing_ok=True)
         with transaction() as db:
-            previous = owned(db, uid, receipt_id, "sync_receipt")
-            return previous.data["job_id"]
+            return owned(db, uid, receipt_id, "sync_receipt").data["job_id"]
     except BaseException:
         destination.unlink(missing_ok=True)
         raise
@@ -245,18 +298,31 @@ def sync_status(job_id: str, user=Depends(current_user)):
         job = db.get(Job, job_id)
         if not job or job.user_id != user.id:
             raise HTTPException(404, "Job not found")
-        count = job.payload.get("file_count", 1)
-        success = job.status == "completed"
+        # One upload can have become several conversations; it is done when all are.
+        jobs = [job, *(db.get(Job, sibling) for sibling in job.payload.get("sibling_jobs", []))]
+        jobs = [item for item in jobs if item is not None]
+        failed = [item for item in jobs if item.status in {"failed", "cancelled"}]
+        active = [item for item in jobs if item.status in {"queued", "running"}]
+        status = (active or failed or jobs)[0].status
+        status = "failed" if status == "cancelled" else status
+        count = sum(item.payload.get("file_count", 1) for item in jobs)
+        success = status == "completed"
+        conversations = [
+            conversation
+            for item in jobs
+            for conversation in [item.payload["conversation_id"], *item.payload.get("split_conversations", [])]
+        ]
         return {
             **job_wire(job),
-            "status": "failed" if job.status == "cancelled" else job.status,
+            "status": status,
+            "error": None if active else (failed or jobs)[0].error,
             "total_segments": count,
             "processed_segments": count if success else 0,
             "successful_segments": count if success else 0,
-            "failed_segments": count if job.status == "failed" else 0,
+            "failed_segments": count if status == "failed" else 0,
             "result": (
                 {
-                    "new_memories": [job.payload["conversation_id"]],
+                    "new_memories": conversations,
                     "updated_memories": [],
                     "total_segments": count,
                     "failed_segments": 0,

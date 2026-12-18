@@ -17,7 +17,7 @@ from selfhost.db import Job, Record, User, emit, ident, now, owned, transaction
 from selfhost.extraction import is_uninteresting, normalize_extraction
 from selfhost.localization import label, output_language_rule
 from selfhost.profiles import completion
-from selfhost.records import queue_audio_part, queue_enrich_job
+from selfhost.records import conversation_data, queue_audio_part, queue_enrich_job
 from selfhost.search import index_record, purge_index
 from selfhost.voiceprint import classify_segments, diarize_segments
 
@@ -219,6 +219,8 @@ Esquema: {{
 
 def finished_at(data):
     """End of a recording uploaded later is its own end, not the processing time."""
+    if data.get("last_audio_at"):
+        return data["last_audio_at"]
     if not data.get("received_at"):
         return now().isoformat()
     seconds = sum(float(audio.get("duration") or 0) for audio in data.get("audio_files", []))
@@ -440,6 +442,145 @@ def merge_audio_part(data, file_id, segments, duration):
     return sorted(combined, key=lambda item: item["start"])
 
 
+def speech_parts(segments, duration, gap):
+    """Cut a recording where nobody speaks for `gap` seconds.
+
+    Returns `(start, end, segments)` parts. Cuts fall in the middle of the pause,
+    so together the parts still hold the whole recording.
+    """
+    spoken = sorted((item for item in segments if item["text"].strip()), key=lambda item: item["start"])
+    cuts, end = [], None
+    for segment in spoken:
+        if gap and end is not None and segment["start"] - end >= gap:
+            cuts.append((end + segment["start"]) / 2)
+        end = max(end or 0.0, segment["end"])
+    edges = [0.0, *cuts, duration]
+    return [
+        (
+            start,
+            stop,
+            [item for item in segments if start <= item["start"] and (item["start"] < stop or stop == duration)],
+        )
+        for start, stop in zip(edges, edges[1:])
+    ]
+
+
+def separable(data, file_id):
+    """Only a capture held in one file can be cut; a file the user chose stays whole."""
+    chosen = data.get("starred") or (data.get("imported") and not data.get("received_at"))
+    return not chosen and data.get("file_ids") == [file_id]
+
+
+def separate_conversations(job, source, segments, duration):
+    """Give each discussion of a long recording its own conversation.
+
+    The job keeps the first part, whose segments and duration are returned. The
+    others already have their transcript and only need a summary.
+    """
+    from uuid import NAMESPACE_URL, uuid5
+
+    original = job.payload["file_id"]
+    parts = speech_parts(segments, duration, settings().conversation_gap_minutes * 60)
+    if len(parts) < 2:
+        return segments, duration
+    with transaction() as db:
+        if not separable(owned(db, job.user_id, job.payload["conversation_id"], "conversation").data, original):
+            return segments, duration
+
+    # Stable ids make a retry rewrite the same files and records.
+    def stable(kind, index):
+        return str(uuid5(NAMESPACE_URL, f"ollomi:{original}:{kind}:{index}"))
+
+    files = [stable("file", index) for index in range(len(parts))]
+    for file_id, (start, stop, _) in zip(files, parts):
+        checkpoint(job, 58)
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{start:.3f}", "-i", str(source)]
+        command += ["-t", f"{stop - start:.3f}", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav"]
+        subprocess.run(
+            [*command, str(storage_path(job.user_id, file_id))], check=True, timeout=600, capture_output=True
+        )
+
+    def shifted(start, items):
+        return [{**item, "start": item["start"] - start, "end": item["end"] - start} for item in items]
+
+    with transaction() as db:
+        live = db.scalar(select(Job).where(Job.id == job.id).with_for_update())
+        if not live or live.status != "running" or live.lease_token != job.lease_token:
+            raise Cancelled()
+        row = owned(db, job.user_id, job.payload["conversation_id"], "conversation")
+        if not separable(row.data, original):
+            for file_id in files:
+                storage_path(job.user_id, file_id).unlink(missing_ok=True)
+            return segments, duration
+        began = datetime.fromisoformat(row.data["started_at"])
+        kept = {key: row.data[key] for key in ("source", "language", "imported", "received_at") if key in row.data}
+        conversations = [row.id, *(stable("conversation", index) for index in range(1, len(parts)))]
+        for index, (conversation_id, file_id, (start, stop, items)) in enumerate(zip(conversations, files, parts)):
+            db.add(
+                Record(
+                    id=file_id,
+                    user_id=job.user_id,
+                    kind="file",
+                    data={"name": "recording.wav", "content_type": "audio/wav", "conversation_id": conversation_id},
+                )
+            )
+            if not index:
+                continue
+            at, until = began + timedelta(seconds=start), began + timedelta(seconds=stop)
+            child = Record(
+                id=conversation_id,
+                user_id=job.user_id,
+                kind="conversation",
+                created_at=at,
+                data=conversation_data(
+                    {
+                        **kept,
+                        "started_at": at.isoformat(),
+                        "finished_at": until.isoformat(),
+                        "last_audio_at": until.isoformat(),
+                        "file_ids": [file_id],
+                        "audio_files": [
+                            {
+                                "id": file_id,
+                                "uid": job.user_id,
+                                "conversation_id": conversation_id,
+                                "duration": stop - start,
+                                "chunk_timestamps": [0.0],
+                                "provider": "local",
+                                "started_at": at.isoformat(),
+                            }
+                        ],
+                        "transcript_segments": merge_audio_part(
+                            {"file_ids": [file_id]}, file_id, shifted(start, items), stop - start
+                        ),
+                    }
+                ),
+            )
+            db.add(child)
+            db.flush()
+            enrich = queue_enrich_job(db, child)
+            enrich.payload = {**enrich.payload, "retain_audio": job.payload.get("retain_audio", True)}
+            emit(db, job.user_id, "conversation_created", {"id": child.id})
+        row.data = {
+            **row.data,
+            "file_ids": [files[0]],
+            "audio_files": [],
+            "transcript_segments": [
+                item for item in row.data.get("transcript_segments", []) if item.get("file_id") != original
+            ],
+            "last_audio_at": (began + timedelta(seconds=parts[0][1])).isoformat(),
+            # A capture that reconnects goes on with the discussion it left.
+            "continued_by": conversations[-1],
+        }
+        recording = db.get(Record, original)
+        if recording:
+            db.delete(recording)
+        db.add(Job(user_id=job.user_id, kind="purge_files", payload={"file_ids": [original]}))
+        live.payload = {**live.payload, "file_id": files[0], "split_conversations": conversations[1:]}
+        job.payload = dict(live.payload)
+    return parts[0][2], parts[0][1]
+
+
 def process_audio(job):
     source = storage_path(job.user_id, job.payload["file_id"])
     duration = probe_audio(source)
@@ -497,6 +638,7 @@ def process_audio(job):
                     segment["speaker"] = f"SPEAKER_{index * 100 + int(str(segment['speaker']).split('_')[-1])}"
             segments.extend(batch)
             offset += probe_audio(clip)
+        segments, duration = separate_conversations(job, source, segments, duration)
         with transaction() as db:
             live = db.scalar(select(Job).where(Job.id == job.id).with_for_update())
             if not live or live.status != "running" or live.lease_token != job.lease_token:

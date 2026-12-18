@@ -36,6 +36,8 @@ A refresh token is replaced at each use. The one it replaces stays valid for 24 
 
 `POST /v2/voice-message/transcribe` turns audio dictated in the chat into text (`{"transcript": …}`) and stores nothing.
 
+A pause of `OLLOMI_CONVERSATION_GAP_MINUTES` (10 by default, also editable in the admin panel, 0 disables it) separates discussions. It applies to pending recordings sent together, to a capture that reconnects later with the same id, and to long stretches without speech inside one recording. Cuts fall in the middle of the pause and no audio is dropped. Files imported by hand and starred conversations are never cut.
+
 A conversation in which the summary model finds nothing worth reading again (songs, television, isolated words) and from which no fact was extracted is marked `discarded`. It is hidden from the main list, never deleted; the app shows it with *Show discarded conversations*. Files imported by hand and starred conversations are never hidden.
 
 After `last_memory`, `/v4/listen` emits additive `service_status` events. Their public contract is `ready`, `audio_received`, `transcribing`, `no_speech`, `live_stt_unavailable` or `transcription_delayed`, always with `source`; `audio_received` also includes a normalized `audio_level` in the range 0–1. Provider errors are deliberately not exposed. Old clients can ignore these events and continue receiving transcript segment arrays and the final processing event.
