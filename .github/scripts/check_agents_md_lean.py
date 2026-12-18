@@ -27,7 +27,7 @@ from pathlib import Path
 
 # path -> (max_lines, max_bytes). Ratchet down; never up.
 BUDGETS: dict[str, tuple[int, int]] = {
-    "AGENTS.md": (151, 17_996),
+    "AGENTS.md": (149, 17_520),
     ".github/AGENTS.md": (45, 4_500),
     "app/AGENTS.md": (158, 11_422),
     "backend/AGENTS.md": (307, 38_954),
