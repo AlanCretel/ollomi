@@ -56,7 +56,11 @@ internal class NativeBleStreamSettingsReader(private val prefs: NativeBlePrefere
     fun settings(): NativeBleStreamSettings? {
         val config = config() ?: return null
         val uid = prefs.string("uid")
-        val token = prefs.string("nativeAuthToken").ifEmpty { prefs.string("authToken") }
+        // The access token expires minutes after the app is closed; the capture
+        // token lasts as long as the session. Older servers issue none.
+        val token = prefs.string("nativeCaptureToken")
+            .ifEmpty { prefs.string("nativeAuthToken") }
+            .ifEmpty { prefs.string("authToken") }
         if (uid.isEmpty() || token.isEmpty()) return null
         return NativeBleStreamSettings(
             config, uid, token, prefs.string("deviceIdHash"),

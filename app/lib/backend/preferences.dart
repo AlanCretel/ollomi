@@ -53,6 +53,10 @@ class SharedPreferencesUtil {
   /// Plain prefs mirror for in-tree native readers (Android background socket).
   static const String _nativeAuthTokenPrefsKey = 'nativeAuthToken';
 
+  /// Session-long token that only opens the capture socket. The native streamer
+  /// prefers it because nothing refreshes [authToken] while the app is closed.
+  static const String _nativeCaptureTokenPrefsKey = 'nativeCaptureToken';
+
   static bool _mirrorNativeAuthToken = false;
 
   static const int _duplicateKeychainItem = -25299;
@@ -210,6 +214,16 @@ class SharedPreferencesUtil {
       await prefs.remove(_nativeAuthTokenPrefsKey);
     } else {
       await prefs.setString(_nativeAuthTokenPrefsKey, value);
+    }
+  }
+
+  /// Stores the server's capture token for the native streamer. Older servers
+  /// send none: the mirrored access token then remains the fallback.
+  Future<void> setNativeCaptureToken(String? value) async {
+    if (value == null || value.isEmpty || !_mirrorNativeAuthToken) {
+      await remove(_nativeCaptureTokenPrefsKey);
+    } else {
+      await saveString(_nativeCaptureTokenPrefsKey, value);
     }
   }
 
@@ -1006,6 +1020,9 @@ class SharedPreferencesUtil {
     final ownerUid = uid;
     if (ownerUid.isNotEmpty) _scopeLegacyUserData(ownerUid);
     authToken = '';
+    // Only sign-out drops it: a failed refresh also blanks [authToken], and that
+    // must not silence a pendant the native service is still streaming.
+    unawaited(setNativeCaptureToken(null));
     tokenExpirationTime = 0;
     uid = '';
     email = '';

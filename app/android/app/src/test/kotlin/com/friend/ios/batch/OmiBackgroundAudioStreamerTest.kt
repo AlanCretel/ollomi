@@ -113,6 +113,16 @@ class OmiBackgroundAudioStreamerTest {
         assertEquals(listOf(1, 2), refreshed.values())
     }
 
+    @Test fun `capture token outlives the access token once the app is closed`() {
+        val h = Harness()
+        h.prefs.values["nativeCaptureToken"] = "capture-token"
+        h.frame()
+        assertEquals("Bearer capture-token", h.sockets.single().request().header("Authorization"))
+        h.prefs.values["nativeAuthToken"] = "token-b"
+        h.frame()
+        assertEquals(1, h.sockets.size)
+    }
+
     @Test fun `account switch clears audio and cached or late transcripts`() {
         OmiBackgroundAudioStreamer.drainCachedTranscriptMessages()
         val h = Harness()
