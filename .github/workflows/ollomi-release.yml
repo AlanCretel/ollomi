@@ -26,6 +26,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      # Backend checks install the pinned requirements, which have no wheels for
+      # the newer Python the runner image ships by default.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
       # Some manifest checks shell out to repo scripts that require uv; without it the lane dies on the first check.
       - uses: astral-sh/setup-uv@v10.2.0
       - name: Run shared CI contract checks

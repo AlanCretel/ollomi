@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Ollomi · Administració</title>
   <link rel="stylesheet" href="/admin/assets/admin.css">
+  <script src="/admin/assets/i18n.js" defer></script>
   <script src="/admin/assets/admin.js" defer></script>
 </head>
 <body>
@@ -45,7 +46,7 @@
           <input type="hidden" name="profile_id">
           <label>Tasca<select name="purpose" required><option value="stt">Transcripció</option><option value="chat">Processament i xat</option><option value="embedding">Embeddings</option></select></label>
           <label>Nom<input name="name" maxlength="100" required></label>
-          <label>Proveïdor<select name="provider" required><option value="custom">Personalitzat</option><option value="openai">OpenAI</option><option value="openrouter">OpenRouter</option><option value="ollama">Ollama</option><option value="ollama-cloud">Ollama Cloud</option><option value="whisper">Whisper</option><option value="gemini">Google Gemini</option><option value="assemblyai">AssemblyAI</option><option value="deepgram">Deepgram</option><option value="voyage">Voyage AI</option><option value="cohere">Cohere</option></select></label>
+          <label>Proveïdor<select name="provider" required><option value="custom">Personalitzat</option><option value="openai">OpenAI</option><option value="openrouter">OpenRouter</option><option value="ollama">Ollama</option><option value="ollama-cloud">Ollama Cloud</option><option value="whisper">Whisper</option><option value="whisperx">WhisperX</option><option value="gemini">Google Gemini</option><option value="assemblyai">AssemblyAI</option><option value="deepgram">Deepgram</option><option value="voyage">Voyage AI</option><option value="cohere">Cohere</option></select></label>
           <label>Model<input name="model" maxlength="200" required></label>
           <label class="wide">URL base<input name="base_url" type="url" maxlength="2000" placeholder="https://…/v1" required></label>
           <label>Clau API <span class="hint">Deixa-la en blanc per conservar l’actual</span><input name="api_key" type="password" autocomplete="off" maxlength="4096"></label>

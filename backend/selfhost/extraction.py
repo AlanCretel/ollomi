@@ -57,7 +57,7 @@ def _objects(value: Any, limit: int = 40) -> list[dict[str, Any]]:
     return [item for item in value[:limit] if isinstance(item, dict)]
 
 
-def normalize_extraction(raw: Any, transcript: str) -> dict[str, Any]:
+def normalize_extraction(raw: Any, transcript: str, default_title: str = "Conversación") -> dict[str, Any]:
     """Return the durable extraction schema, discarding malformed candidates."""
     raw = raw if isinstance(raw, dict) else {}
     tasks = []
@@ -159,7 +159,7 @@ def normalize_extraction(raw: Any, transcript: str) -> dict[str, Any]:
             )
 
     return {
-        "title": _text(raw.get("title"), 300) or "Conversación",
+        "title": _text(raw.get("title"), 300) or default_title,
         "overview": _text(raw.get("overview"), 6000),
         "emoji": _text(raw.get("emoji"), 16),
         "category": raw.get("category") if raw.get("category") in _CATEGORIES else "other",

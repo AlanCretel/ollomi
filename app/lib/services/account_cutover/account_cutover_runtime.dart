@@ -249,13 +249,16 @@ class AccountCutoverRuntime extends ChangeNotifier {
     return true;
   }
 
+  /// Whether recordings waiting on this phone may be uploaded.
+  ///
+  /// Ollomi servers host one local data generation and never migrate accounts,
+  /// so only a fence the server itself announced for this owner stops uploads.
+  /// A control document that is still loading, or that failed to load, is not
+  /// one: treating it as a quarantine left recordings stuck on the phone while
+  /// the server was ready to take them. The server still authenticates every
+  /// upload, and WAL files are scoped to the account that recorded them.
   bool get allowsOfflineQueueUpload {
-    if (!_resolvedForOwner) return false;
-    return _gate.shouldUploadOfflineQueues(_control);
-  }
-
-  bool get quarantinesOfflineQueues {
-    if (!_resolvedForOwner) return true;
-    return _gate.shouldQuarantineOfflineQueues(_control);
+    final announced = _lastAuthoritativeControl;
+    return announced == null || _gate.shouldUploadOfflineQueues(announced);
   }
 }

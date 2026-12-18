@@ -241,6 +241,10 @@ El seed de perfiles no impide arrancar por un fallo DNS transitorio: conserva la
 
 `OPTIONS` se envía como parámetros adicionales. Por ejemplo, para un transcriptor que no admita `verbose_json`, use `OLLOMI_STT2_OPTIONS={"response_format":"json"}`. Las respuestas sin segmentos se guardan como un único segmento con la duración total del audio.
 
+`OLLOMI_STT_TIMEOUT_SECONDS` (600 por defecto) limita cada petición de transcripción. Debe ser al menos 30 y menor que `OLLOMI_JOB_LEASE_SECONDS` (900); para un valor mayor, aumente ambos.
+
+`whisperx` usa el endpoint nativo `POST /asr` de un servidor WhisperX, que devuelve los turnos de cada hablante. Indique la raíz del servidor, sin `/v1`, y en `MODEL` un modelo que ese servidor pueda cargar. `OPTIONS` añade parámetros de consulta, por ejemplo `{"min_speakers":1,"max_speakers":4}`.
+
 Ejemplos de endpoints compatibles:
 
 | Propósito | URL base | Modelo |
@@ -248,6 +252,7 @@ Ejemplos de endpoints compatibles:
 | Whisper del Compose | `http://stt:8000/v1` | `small` o directorio instalado |
 | Ollama del Compose | `http://ollama:11434/v1` | nombre instalado con `ollama pull` |
 | Servidor compatible en LAN | `http://servidor-lan:8000/v1` | nombre que exponga ese servidor |
+| WhisperX en LAN (`whisperx`) | `http://servidor-lan:9000` | por ejemplo `large-v3-turbo` |
 | OpenAI | `https://api.openai.com/v1` | modelo compatible con el propósito |
 | OpenRouter | `https://openrouter.ai/api/v1` | identificador del catálogo |
 | Ollama Cloud | `https://ollama.com/v1` | nombre cloud, por ejemplo `gemma4:31b` |

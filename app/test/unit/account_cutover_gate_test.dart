@@ -227,6 +227,30 @@ void main() {
     expect(runtime.allowsOfflineQueueUpload, isFalse);
   });
 
+  test('recordings upload while the control document is pending or unavailable', () async {
+    final runtime = AccountCutoverRuntime.instance;
+    final pending = Completer<AccountCutoverFetchResult>();
+    final bind = runtime.bindAuthenticatedOwner(
+      'owner-a',
+      client: AccountCutoverControlClient(fetch: () => pending.future),
+    );
+    expect(runtime.isResolvedForOwner, isFalse);
+    expect(runtime.allowsOfflineQueueUpload, isTrue);
+
+    pending.complete(const AccountCutoverFetchResult.unavailable());
+    await bind;
+    expect(runtime.decision, AccountCutoverGateDecision.migrationMaintenance);
+    expect(runtime.allowsOfflineQueueUpload, isTrue);
+
+    // A fence the server announces still stops them.
+    runtime.apply(
+      AccountCutoverControl.fromJson(
+        _validControlJson(state: 'migrating', offlineQueueInstruction: 'quarantine', productTrafficAllowed: false),
+      ),
+    );
+    expect(runtime.allowsOfflineQueueUpload, isFalse);
+  });
+
   test('first bind of a fresh runtime recovers to legacy-compatible after a transport failure', () async {
     final runtime = AccountCutoverRuntime.instance;
     final client = AccountCutoverControlClient(fetch: () async => const AccountCutoverFetchResult.transportFailure());

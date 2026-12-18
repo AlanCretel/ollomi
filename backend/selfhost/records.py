@@ -19,6 +19,7 @@ from selfhost.db import (
     transaction,
     wire,
 )
+from selfhost.localization import label
 from selfhost.profiles import selected_profile
 from selfhost.security import current_user, user_wire
 
@@ -41,7 +42,7 @@ def conversation_data(data=None):
         "apps_results": [],
         "plugins_results": [],
         "structured": {
-            "title": "Nueva conversación",
+            "title": label("new_conversation", (data or {}).get("language")),
             "overview": "",
             "emoji": "",
             "category": "other",
@@ -378,17 +379,35 @@ def edit_segment(record_id: str, body: dict, user=Depends(current_user)):
         return {"status": "ok"}
 
 
+def speaker_assignment(body):
+    """Return `(person_id, is_user)` from either wire shape of a speaker assignment.
+
+    The mobile app sends `{assign_type, value}`; other clients send
+    `{person_id, is_user}`. Reading only the second shape answered 200 to the
+    app while erasing the speaker it had just assigned.
+    """
+    if "assign_type" not in body:
+        return body.get("person_id"), bool(body.get("is_user", False))
+    kind, value = body["assign_type"], body.get("value")
+    if kind == "is_user":
+        return None, str(value).strip().lower() in {"true", "1"}
+    if kind == "person_id":
+        return value or None, False
+    raise HTTPException(422, "assign_type must be is_user or person_id")
+
+
 @router.patch("/v1/conversations/{record_id}/segments/assign-bulk")
 def assign_segments(record_id: str, body: dict, user=Depends(current_user)):
+    person_id, is_user = speaker_assignment(body)
     with transaction() as db:
         row = owned(db, user.id, record_id, "conversation")
-        if body.get("person_id"):
-            owned(db, user.id, body["person_id"], "person")
+        if person_id:
+            owned(db, user.id, person_id, "person")
         indices = set(body.get("segment_indices", []))
         segments = [dict(s) for s in row.data["transcript_segments"]]
         for i, segment in enumerate(segments):
             if i in indices or segment.get("id") in body.get("segment_ids", []):
-                segment.update(person_id=body.get("person_id"), is_user=body.get("is_user", False))
+                segment.update(person_id=person_id, is_user=is_user)
         row.data = {**row.data, "transcript_segments": segments}
         reindex_record(db, user.id, row)
         return {"status": "ok"}

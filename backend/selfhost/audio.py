@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
 from selfhost.config import settings
-from selfhost.db import Job, Record, User, emit, ident, owned, transaction, wire
+from selfhost.db import Job, Record, User, emit, ident, now, owned, transaction, wire
 from selfhost.profiles import call_with_fallback, provider_client, selected_profile
 from selfhost.records import conversation_data, queue_audio_part
 from selfhost.security import authenticate, current_user
@@ -66,7 +66,9 @@ def enqueue_audio(
     conversation_id=None,
     receipt_id=None,
     file_count=1,
+    captured_at=None,
 ):
+    """Admit stored audio. `captured_at` dates a recording uploaded after the fact."""
     with transaction() as db:
         file_row = Record(
             id=file_id,
@@ -98,6 +100,16 @@ def enqueue_audio(
                 "status": "processing",
             }
         else:
+            if captured_at is not None:
+                # Lists sort and group on created_at, so an offline recording
+                # must carry the time it was made, not the time it arrived.
+                row.created_at = captured_at
+                row.data = {
+                    **row.data,
+                    "started_at": captured_at.isoformat(),
+                    "finished_at": captured_at.isoformat(),
+                    "received_at": now().isoformat(),
+                }
             db.add(row)
         file_row.data = {**file_row.data, "conversation_id": row.id}
         # Publish the original part for immediate playback: the app shows a draft
@@ -290,7 +302,7 @@ def transcribe_file(profile, path, language="auto", diarize=True, vocabulary=Non
         if not candidate.get("external"):
             data["diarize"] = str(diarize).lower()
         with (
-            provider_client(candidate, timeout=600) as client,
+            provider_client(candidate, timeout=settings().stt_timeout_seconds) as client,
             Path(path).open("rb") as file,
         ):
             response = client.post(
@@ -300,6 +312,43 @@ def transcribe_file(profile, path, language="auto", diarize=True, vocabulary=Non
             )
             response.raise_for_status()
             return response.json()
+
+    def whisperx(candidate):
+        # WhisperX only returns speaker turns from its native endpoint; its
+        # OpenAI-compatible route drops them.
+        options = dict((candidate.get("capabilities") or {}).get("options", {}))
+        params = {
+            "output": "json",
+            "task": "transcribe",
+            "diarize": str(diarize).lower(),
+            "model": candidate["model"],
+            **options,
+        }
+        if language != "auto":
+            params["language"] = language
+        with (
+            provider_client(candidate, timeout=settings().stt_timeout_seconds) as client,
+            Path(path).open("rb") as file,
+        ):
+            response = client.post("asr", params=params, files={"audio_file": ("audio.wav", file, "audio/wav")})
+            response.raise_for_status()
+            payload = response.json()
+        rows = payload.get("segments")
+        if not isinstance(rows, list):
+            raise ValueError("WhisperX response has no segments")
+        segments = [
+            {
+                "start": row.get("start") or 0,
+                "end": row.get("end") or row.get("start") or 0,
+                "text": (row.get("text") or "").strip(),
+                "speaker": row.get("speaker"),
+            }
+            for row in rows
+        ]
+        text = payload.get("text")
+        if not isinstance(text, str):
+            text = " ".join(segment["text"] for segment in segments)
+        return {"text": text, "segments": segments}
 
     def deepgram(candidate):
         options = dict((candidate.get("capabilities") or {}).get("options", {}))
@@ -315,7 +364,10 @@ def transcribe_file(profile, path, language="auto", diarize=True, vocabulary=Non
         if vocabulary:
             # Deepgram repeats the keyword query parameter for each term.
             params["keywords"] = vocabulary
-        with provider_client(candidate, timeout=600) as client, Path(path).open("rb") as file:
+        with (
+            provider_client(candidate, timeout=settings().stt_timeout_seconds) as client,
+            Path(path).open("rb") as file,
+        ):
             response = client.post("listen", params=params, content=file, headers={"Content-Type": "audio/wav"})
             response.raise_for_status()
             payload = response.json()
@@ -333,7 +385,10 @@ def transcribe_file(profile, path, language="auto", diarize=True, vocabulary=Non
 
     def assemblyai(candidate):
         options = dict((candidate.get("capabilities") or {}).get("options", {}))
-        with provider_client(candidate, timeout=600) as client, Path(path).open("rb") as file:
+        with (
+            provider_client(candidate, timeout=settings().stt_timeout_seconds) as client,
+            Path(path).open("rb") as file,
+        ):
             upload = client.post("upload", content=file, headers={"Content-Type": "application/octet-stream"})
             upload.raise_for_status()
             upload_url = upload.json().get("upload_url")
@@ -356,7 +411,7 @@ def transcribe_file(profile, path, language="auto", diarize=True, vocabulary=Non
             transcript_id = submitted.json().get("id")
             if not isinstance(transcript_id, str) or not transcript_id:
                 raise ValueError("AssemblyAI did not return a transcript ID")
-            deadline = time.monotonic() + 600
+            deadline = time.monotonic() + settings().stt_timeout_seconds
             while True:
                 response = client.get("transcript/" + transcript_id)
                 response.raise_for_status()
@@ -407,7 +462,10 @@ def transcribe_file(profile, path, language="auto", diarize=True, vocabulary=Non
             if not isinstance(mode, dict):
                 raise ValueError("Gemini transcription mode is invalid")
             transcription["mode"] = {"type": "verbatim", **mode, "diarization_mode": "speaker"}
-        with provider_client(candidate, timeout=600) as client, Path(path).open("rb") as file:
+        with (
+            provider_client(candidate, timeout=settings().stt_timeout_seconds) as client,
+            Path(path).open("rb") as file,
+        ):
             uploaded = client.post(
                 "upload/v1beta/files",
                 content=file,
@@ -476,7 +534,9 @@ def transcribe_file(profile, path, language="auto", diarize=True, vocabulary=Non
 
     def request(candidate):
         provider = (candidate.get("capabilities") or {}).get("provider", "custom").lower()
-        if provider == "deepgram":
+        if provider == "whisperx":
+            result = whisperx(candidate)
+        elif provider == "deepgram":
             result = deepgram(candidate)
         elif provider == "assemblyai":
             result = assemblyai(candidate)

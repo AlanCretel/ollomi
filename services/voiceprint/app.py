@@ -5,6 +5,8 @@ host that can keep the ECAPA model cached, and expose it only to Ollomi over a
 private network or HTTPS reverse proxy.
 """
 
+import ctypes
+import gc
 import io
 import math
 import os
@@ -28,6 +30,21 @@ DIARIZATION_STEP_SECONDS = float(os.getenv("VOICEPRINT_DIARIZATION_STEP_SECONDS"
 DIARIZATION_THRESHOLD = float(os.getenv("VOICEPRINT_DIARIZATION_THRESHOLD", "0.68"))
 MAX_SPEAKERS = int(os.getenv("VOICEPRINT_MAX_SPEAKERS", "8"))
 _classifier = None
+try:
+    _libc = ctypes.CDLL("libc.so.6")
+except OSError:  # not glibc: there is nothing to trim
+    _libc = None
+
+
+def release_memory():
+    """Return freed audio buffers to the system.
+
+    A few minutes of audio needs several GB while it is embedded. glibc keeps
+    that memory after the request, so an idle service stayed at its peak.
+    """
+    gc.collect()
+    if _libc is not None:
+        _libc.malloc_trim(0)
 
 
 def classifier():
@@ -201,6 +218,8 @@ async def embeddings(request: Request, file: UploadFile = File(...)):
         return {"embedding": embedding(content)}
     finally:
         await file.close()
+        content = None
+        release_memory()
 
 
 @app.post("/v1/diarize")
@@ -213,3 +232,5 @@ async def diarize_audio(request: Request, file: UploadFile = File(...)):
         return {"segments": diarize(content), "retains_audio": False}
     finally:
         await file.close()
+        content = None
+        release_memory()

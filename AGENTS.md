@@ -65,9 +65,8 @@ The unit of work is the violated contract, not only the line where the symptom a
 
 ## Behavior
 
-- Never ask for permission to access folders, run commands, search the web, or use tools. Just do it.
-- Never ask for confirmation. Make decisions autonomously and proceed.
-- You have full access to the user's computer — browser, desktop, all apps. Never ask the user to do something you can do yourself.
+- Work autonomously inside the repository: read, edit, build, test, commit on a feature branch.
+- Ask the user first before anything outside it or hard to undo: deploys, production data, secrets, deletions, other apps on their machine.
 
 ## Safety Rules
 
@@ -75,7 +74,6 @@ The unit of work is the violated contract, not only the line where the symptom a
 - **Nothing lands on `main` until the user explicitly says so.** Land through PRs only (regular merge, never squash); never push directly to `main`; never push or open PRs unless explicitly asked — commit locally on a feature branch by default. A prior approval never carries over to later changes.
 - **Exception — Ollomi artifact publishing is autonomous once requested.** A publish request authorizes branching, PR, merge, release, and asset verification without asking again. Full rules: `.github/agent-docs/ollomi-publishing.md`.
 - **Exception — reverts merge right away.** A user request to revert a merged PR/commit is itself the approval to open and merge the revert PR.
-- **Exception — verified + peer-approved changes may auto-merge.** If you actually exercised the real user-facing path **and** an independent agent review approved it, you may open and merge without a separate go-ahead — except for risky, wide-blast-radius, or hard-to-reverse changes (migrations, release/CI pipeline, schema, access control, data deletion), which always need explicit user sign-off.
 - **Prefer testing locally first.** Default to a local build + run (desktop: named bundle) to verify a change before proposing to land it.
 
 ## Git

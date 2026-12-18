@@ -30,6 +30,14 @@ migration-maintenance before product traffic.
 - Advertise `offline_queue_instruction=drain` after the account has entered
   `migrating` (drain is only legal before the migration fence).
 
+## Ollomi fork scope
+
+A self-hosted Ollomi server keeps one local data generation and always answers
+`legacy`/`none`, so no account migration can be in progress. The mobile offline
+queue therefore stops only for a fence the server announced for that owner. A
+control document that is pending or unavailable still fences the rest of the
+product, but does not quarantine recordings waiting on the phone.
+
 ## Surfaces
 
 - Backend cutover state, fence, coordinator, control route

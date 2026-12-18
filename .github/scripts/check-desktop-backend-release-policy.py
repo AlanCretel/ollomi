@@ -432,7 +432,23 @@ def validate_all(
     ]
 
 
+RELEASE_WORKFLOWS = (
+    "desktop_backend_auto_dev.yml",
+    "desktop_backend_prod.yml",
+    "desktop_promote_prod.yml",
+    "desktop_backend_recover_prod.yml",
+)
+
+
+def ships_release_workflows() -> bool:
+    """False in a fork without Omi's desktop cloud release; a partial set still fails."""
+    return any((WORKFLOWS / name).exists() for name in RELEASE_WORKFLOWS)
+
+
 def main() -> int:
+    if not ships_release_workflows():
+        print("SKIP: this repository ships no desktop-backend release workflow")
+        return 0
     errors = validate_all(
         dev=(WORKFLOWS / "desktop_backend_auto_dev.yml").read_text(encoding="utf-8"),
         prod=(WORKFLOWS / "desktop_backend_prod.yml").read_text(encoding="utf-8"),
