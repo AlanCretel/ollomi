@@ -85,6 +85,52 @@ void main() {
     expect(provider.bestAutoConnectCandidate([device('other')]), isNull);
   });
 
+  test('opening the app adopts a link the background service kept', () async {
+    final prefs = SharedPreferencesUtil();
+    await prefs.btDeviceSet(device('off'));
+    await prefs.btDeviceSet(device('linked'));
+    await prefs.setDeviceAutoConnectFor('off', false);
+
+    final checked = <String>[];
+    final connected = <String>[];
+    final provider = DeviceProvider(
+      nativeLinkChecker: (id) async {
+        checked.add(id);
+        return true;
+      },
+      knownDeviceConnector: (id) async {
+        connected.add(id);
+        return true;
+      },
+    );
+    addTearDown(provider.dispose);
+
+    // No scan result is involved: a connected pendant does not advertise.
+    await provider.initiateConnection('test');
+    await pumpEventQueue();
+
+    expect(checked, ['linked']);
+    expect(connected, ['linked']);
+  });
+
+  test('a device without a native link is never connected blind', () async {
+    await SharedPreferencesUtil().btDeviceSet(device('away'));
+    final connected = <String>[];
+    final provider = DeviceProvider(
+      nativeLinkChecker: (_) async => false,
+      knownDeviceConnector: (id) async {
+        connected.add(id);
+        return true;
+      },
+    );
+    addTearDown(provider.dispose);
+
+    await provider.initiateConnection('test');
+    await pumpEventQueue();
+
+    expect(connected, isEmpty);
+  });
+
   test('the master switch disables auto-connect', () async {
     final prefs = SharedPreferencesUtil();
     await prefs.btDeviceSet(device('a'));

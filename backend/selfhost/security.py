@@ -19,11 +19,7 @@ bearer = HTTPBearer(auto_error=False)
 
 
 def cipher():
-    return Fernet(
-        base64.urlsafe_b64encode(
-            hashlib.sha256(settings().secret_key.get_secret_value().encode()).digest()
-        )
-    )
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(settings().secret_key.get_secret_value().encode()).digest()))
 
 
 def seal(value):
@@ -52,6 +48,10 @@ def user_wire(user):
     }
 
 
+APP_AUDIENCE = "ollomi-app"
+CAPTURE_AUDIENCE = "ollomi-capture"
+
+
 def tokens(db, user, session=None):
     refresh = secrets.token_urlsafe(48)
     if session is None:
@@ -61,20 +61,27 @@ def tokens(db, user, session=None):
     session.expires_at = now() + timedelta(days=settings().refresh_days)
     db.flush()
     expires = now() + timedelta(minutes=settings().access_minutes)
-    access = jwt.encode(
-        {
-            "sub": user.id,
-            "sid": session.id,
-            "exp": expires,
-            "iat": now(),
-            "iss": "ollomi",
-            "aud": "ollomi-app",
-        },
-        settings().secret_key.get_secret_value(),
-        algorithm="HS256",
-    )
+
+    def sign(audience, expires_at):
+        return jwt.encode(
+            {
+                "sub": user.id,
+                "sid": session.id,
+                "exp": expires_at,
+                "iat": now(),
+                "iss": "ollomi",
+                "aud": audience,
+            },
+            settings().secret_key.get_secret_value(),
+            algorithm="HS256",
+        )
+
     return {
-        "access_token": access,
+        "access_token": sign(APP_AUDIENCE, expires),
+        # The phone keeps streaming a pendant while the app is closed, when
+        # nothing can refresh the access token. This one lives as long as the
+        # session, opens the capture socket only, and dies with the session.
+        "capture_token": sign(CAPTURE_AUDIENCE, aware(session.expires_at)),
         "refresh_token": refresh,
         "token_type": "bearer",
         "expires_at": expires.isoformat(),
@@ -82,13 +89,14 @@ def tokens(db, user, session=None):
     }
 
 
-def authenticate(token):
+def authenticate(token, *, capture=False):
+    """Resolve a bearer token; only the capture socket passes `capture=True`."""
     try:
         claims = jwt.decode(
             token,
             settings().secret_key.get_secret_value(),
             algorithms=["HS256"],
-            audience="ollomi-app",
+            audience=[APP_AUDIENCE, CAPTURE_AUDIENCE] if capture else APP_AUDIENCE,
             issuer="ollomi",
         )
         with transaction() as db:
@@ -105,16 +113,12 @@ def authenticate(token):
                 raise ValueError("Invalid session")
             return user
     except (jwt.PyJWTError, ValueError, KeyError):
-        raise HTTPException(
-            401, "Session expired", headers={"WWW-Authenticate": "Bearer"}
-        ) from None
+        raise HTTPException(401, "Session expired", headers={"WWW-Authenticate": "Bearer"}) from None
 
 
 def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
     if credentials is None:
-        raise HTTPException(
-            401, "Authentication required", headers={"WWW-Authenticate": "Bearer"}
-        )
+        raise HTTPException(401, "Authentication required", headers={"WWW-Authenticate": "Bearer"})
     return authenticate(credentials.credentials)
 
 
@@ -146,11 +150,7 @@ def revoke_credentials(db, user_id, *, keep_session_id=None):
 
 def rotate(refresh):
     with transaction() as db:
-        session = db.scalar(
-            select(Session)
-            .where(Session.refresh_hash == digest(refresh))
-            .with_for_update()
-        )
+        session = db.scalar(select(Session).where(Session.refresh_hash == digest(refresh)).with_for_update())
         if not session or session.revoked or aware(session.expires_at) <= now():
             raise HTTPException(401, "Session expired")
         user = db.get(User, session.user_id)

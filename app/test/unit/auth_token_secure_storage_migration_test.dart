@@ -75,6 +75,30 @@ void main() {
     expect(await secure.read(key: 'authToken'), isNull);
   });
 
+  test('the capture token is mirrored for the native streamer and cleared on sign-out', () async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    await SharedPreferencesUtil.init(secureStorage: const FlutterSecureStorage(), mirrorNativeAuthToken: true);
+    final prefs = await SharedPreferences.getInstance();
+
+    await SharedPreferencesUtil().setNativeCaptureToken('capture');
+    expect(prefs.getString('nativeCaptureToken'), 'capture');
+
+    // Signed in again to a server that predates capture tokens.
+    await SharedPreferencesUtil().setNativeCaptureToken(null);
+    expect(prefs.containsKey('nativeCaptureToken'), isFalse);
+
+    await SharedPreferencesUtil().setNativeCaptureToken('capture');
+    // A failed refresh blanks the access token while the session is still valid.
+    SharedPreferencesUtil().authToken = '';
+    await pumpEventQueue();
+    expect(prefs.getString('nativeCaptureToken'), 'capture');
+
+    SharedPreferencesUtil().clearUserDisplayCache();
+    await pumpEventQueue();
+    expect(prefs.containsKey('nativeCaptureToken'), isFalse);
+  });
+
   test('init under flutter_test migrates prefs token without a plugin channel', () async {
     SharedPreferences.setMockInitialValues({'authToken': 'test-fallback-token'});
     await SharedPreferencesUtil.init();

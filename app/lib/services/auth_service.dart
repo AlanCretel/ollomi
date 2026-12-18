@@ -175,6 +175,8 @@ class AuthService {
     prefs.email = currentUser!.email ?? '';
     prefs.givenName = currentUser!.displayName ?? '';
     prefs.authToken = session['access_token'];
+    final captureToken = session['capture_token'];
+    unawaited(prefs.setNativeCaptureToken(captureToken is String ? captureToken : null));
     prefs.tokenExpirationTime = DateTime.parse(
       session['expires_at'],
     ).millisecondsSinceEpoch;
