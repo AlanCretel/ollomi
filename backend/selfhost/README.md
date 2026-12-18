@@ -32,6 +32,8 @@ Data modifications and durable work admission share a PostgreSQL transaction. Ce
 
 Login and refresh also return a `capture_token`. It lasts as long as the session, opens `/v4/listen` only and is refused by every other route. The Android service uses it to keep streaming a pendant while the app is closed, when nothing can refresh the 15-minute access token. Signing out or revoking the session disables it at once.
 
+A refresh token is replaced at each use. The one it replaces stays valid for 24 hours, so a phone that never received the answer can retry instead of being signed out. Signing out or revoking the session ends both.
+
 `POST /v2/voice-message/transcribe` turns audio dictated in the chat into text (`{"transcript": …}`) and stores nothing.
 
 A conversation in which the summary model finds nothing worth reading again (songs, television, isolated words) and from which no fact was extracted is marked `discarded`. It is hidden from the main list, never deleted; the app shows it with *Show discarded conversations*. Files imported by hand and starred conversations are never hidden.

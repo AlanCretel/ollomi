@@ -49,6 +49,9 @@ class Session(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=ident)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     refresh_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    # The token replaced last, still good for a retry whose answer was lost.
+    previous_refresh_hash: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    previous_refresh_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
 
