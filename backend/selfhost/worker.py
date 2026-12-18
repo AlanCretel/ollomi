@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from selfhost.audio import probe_audio, storage_path, transcribe_file
 from selfhost.config import settings
 from selfhost.db import Job, Record, User, emit, ident, now, owned, transaction
-from selfhost.extraction import normalize_extraction
+from selfhost.extraction import is_uninteresting, normalize_extraction
 from selfhost.localization import label, output_language_rule
 from selfhost.profiles import completion
 from selfhost.records import queue_audio_part, queue_enrich_job
