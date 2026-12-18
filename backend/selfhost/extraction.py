@@ -11,7 +11,6 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-
 _CATEGORIES = {"work", "personal", "meeting", "learning", "health", "finance", "travel", "other"}
 _PRIORITIES = {"low", "normal", "high", "urgent"}
 
@@ -78,7 +77,18 @@ def normalize_extraction(raw: Any, transcript: str, default_title: str = "Conver
         )
     # Older/smaller chat models sometimes return lists of strings.
     if not tasks:
-        tasks = [{"description": value, "assignee": "", "due_at": None, "due_text": "", "priority": "normal", "tags": [], "source_quote": ""} for value in _list(raw.get("action_items"), 40, 2000)]
+        tasks = [
+            {
+                "description": value,
+                "assignee": "",
+                "due_at": None,
+                "due_text": "",
+                "priority": "normal",
+                "tags": [],
+                "source_quote": "",
+            }
+            for value in _list(raw.get("action_items"), 40, 2000)
+        ]
 
     memories = []
     for item in _objects(raw.get("memories")):
@@ -93,7 +103,10 @@ def normalize_extraction(raw: Any, transcript: str, default_title: str = "Conver
                 }
             )
     if not memories:
-        memories = [{"content": value, "category": "interesting", "tags": [], "source_quote": ""} for value in _list(raw.get("memories"), 40, 2000)]
+        memories = [
+            {"content": value, "category": "interesting", "tags": [], "source_quote": ""}
+            for value in _list(raw.get("memories"), 40, 2000)
+        ]
 
     events = []
     for item in _objects(raw.get("events")):
@@ -169,4 +182,18 @@ def normalize_extraction(raw: Any, transcript: str, default_title: str = "Conver
         "memories": memories,
         "goals": goals,
         "people": people,
+        "worth_keeping": raw.get("worth_keeping") is not False,
     }
+
+
+def is_uninteresting(result: dict[str, Any], segments: list[dict[str, Any]]) -> bool:
+    """Whether a recording can be hidden from the main list (never deleted).
+
+    The model's verdict alone is not enough: anything it extracted from the
+    conversation is evidence that the conversation matters.
+    """
+    if not any((segment.get("text") or "").strip() for segment in segments):
+        return True
+    if result.get("worth_keeping", True):
+        return False
+    return not any(result.get(key) for key in ("action_items", "events", "decisions", "memories", "goals"))

@@ -126,3 +126,31 @@ def test_every_label_exists_in_every_language():
     assert label("new_conversation", "auto") == "Nueva conversación"
     assert label("new_conversation", "fr_FR") == "Nouvelle conversation"
     assert label("new_conversation", "de") == "New conversation"
+
+
+def _finish(client, admin, monkeypatch, raw, text):
+    from selfhost import worker
+
+    created = client.post(
+        "/v1/conversations",
+        headers=admin,
+        json={"transcript_segments": [{"text": text, "start": 0, "end": 1}]},
+    ).json()
+    monkeypatch.setattr(worker, "enrichment", lambda *args, **kwargs: normalize_extraction(raw, text))
+    job = worker.claim(created["job_id"])
+    worker.finish_conversation(job, [{"text": text}])
+    return client.get("/v1/conversations/" + job.payload["conversation_id"], headers=admin).json()
+
+
+def test_uninteresting_conversation_is_hidden_but_kept(client, admin, monkeypatch):
+    hidden = _finish(client, admin, monkeypatch, {"title": "Chanson", "worth_keeping": False}, "la la la")
+    assert hidden["discarded"] is True
+    assert hidden["status"] == "completed"
+    assert hidden["transcript_segments"][0]["text"] == "la la la"
+
+
+def test_extracted_facts_outweigh_the_models_verdict(client, admin, monkeypatch):
+    raw = {"title": "Pain", "worth_keeping": False, "action_items": [{"description": "Acheter du pain"}]}
+    assert _finish(client, admin, monkeypatch, raw, "acheter du pain")["discarded"] is False
+    # A model that does not answer the question must never hide anything.
+    assert _finish(client, admin, monkeypatch, {"title": "Bonjour"}, "bonjour")["discarded"] is False

@@ -185,8 +185,9 @@ Esquema: {{
   "decisions": [{{"description": string, "owner": string, "tags": [string], "source_quote": string}}],
   "memories": [{{"content": string, "category": string, "tags": [string], "source_quote": string}}],
   "goals": [{{"title": string, "description": string, "target_at": string|null, "target_text": string, "priority": "low|normal|high|urgent", "tags": [string], "source_quote": string}}],
-  "people": [{{"name": string, "role": string, "organization": string, "relationship": string, "source_quote": string}}]
-}}. Una tarea requiere una acción o compromiso explícito; un evento requiere una cita o fecha explícita. Una preferencia o dato estable puede ser memoria. Devuelve listas vacías cuando no haya evidencia.
+  "people": [{{"name": string, "role": string, "organization": string, "relationship": string, "source_quote": string}}],
+  "worth_keeping": boolean
+}}. worth_keeping es false solamente si la grabación no contiene nada que el usuario querría releer: ruido, canciones, televisión o radio de fondo, palabras sueltas o frases sin contexto. En caso de duda es true. Una tarea requiere una acción o compromiso explícito; un evento requiere una cita o fecha explícita. Una preferencia o dato estable puede ser memoria. Devuelve listas vacías cuando no haya evidencia.
 
 {language_rule}""".format(
                     reference_time=reference_time, time_zone=time_zone, language_rule=language_rule
@@ -328,6 +329,11 @@ def finish_conversation(job, segments):
             "enrichment_failed": enrichment_error is not None,
             "finished_at": finished_at(row.data),
         }
+        # A file the user imported by hand or a starred conversation is wanted
+        # by definition; offline recordings carry `received_at`.
+        chosen = row.data.get("starred") or (row.data.get("imported") and not row.data.get("received_at"))
+        discarded = not chosen and enrichment_error is None and is_uninteresting(result, segments)
+        row.data = {**row.data, "discarded": discarded}
         if enrichment_error:
             row.data = {**row.data, "enrichment_error": enrichment_error}
         db.add(
@@ -387,7 +393,7 @@ def finish_conversation(job, segments):
             )
         )
         has_speech = any((segment.get("text") or "").strip() for segment in segments)
-        if not pending_parts and has_speech and not row.data.get("completion_notified"):
+        if not pending_parts and has_speech and not discarded and not row.data.get("completion_notified"):
             row.data = {**row.data, "completion_notified": True}
             emit(
                 db,
