@@ -812,3 +812,137 @@ def test_voice_message_reports_an_unavailable_provider(client, admin, monkeypatc
     response = client.post("/v2/voice-message/transcribe", headers=admin, files=files)
     assert response.status_code == 502
     assert "secret" not in response.text
+
+
+def test_recordings_made_hours_apart_become_separate_conversations(client, admin):
+    from selfhost.db import Job, transaction
+
+    morning, evening = 1737000000, 1737030000
+    uploads = [
+        (f"audio_omi_pcm16_16000_1_fs160_{start}.bin", _pcm16_frames(1000))
+        for start in (evening + 60, evening, morning)
+    ]
+    response = _sync(client, admin, *uploads)
+    assert response.status_code == 202
+    rows = client.get("/v1/conversations", headers=admin).json()
+    assert [row["started_at"][:16] for row in rows] == ["2025-01-16T12:20", "2025-01-16T04:00"]
+
+    # Sending the same batch again, as after a lost answer, adds nothing.
+    assert _sync(client, admin, *uploads).json()["job_id"] == response.json()["job_id"]
+    assert len(client.get("/v1/conversations", headers=admin).json()) == 2
+
+    status_url = "/v2/sync-local-files/" + response.json()["job_id"]
+    with transaction() as db:
+        db.get(Job, response.json()["job_id"]).status = "completed"
+    assert client.get(status_url, headers=admin).json()["status"] == "queued"
+    with transaction() as db:
+        for job in db.query(Job).filter(Job.kind == "audio"):
+            job.status = "completed"
+    done = client.get(status_url, headers=admin).json()
+    assert done["status"] == "completed"
+    assert set(done["result"]["new_memories"]) == {row["id"] for row in rows}
+    assert done["successful_segments"] == 3
+
+
+def test_a_zero_gap_keeps_one_conversation_per_upload(client, admin, monkeypatch):
+    from selfhost.config import settings
+
+    monkeypatch.setenv("OLLOMI_CONVERSATION_GAP_MINUTES", "0")
+    settings.cache_clear()
+    _sync(
+        client,
+        admin,
+        ("audio_omi_pcm16_16000_1_fs160_1737030000.bin", _pcm16_frames(1000)),
+        ("audio_omi_pcm16_16000_1_fs160_1737000000.bin", _pcm16_frames(1000)),
+    )
+    assert len(client.get("/v1/conversations", headers=admin).json()) == 1
+
+
+def test_capture_resumed_hours_later_starts_another_conversation(client, admin):
+    from datetime import timedelta
+
+    from selfhost.db import Record, now, transaction
+
+    capture = "00000000-0000-0000-0000-0000000000c1"
+    path = "/v4/listen?codec=pcm16&sample_rate=16000&source=omi&client_conversation_id=" + capture
+
+    def record():
+        with client.websocket_connect(path, headers=admin) as socket:
+            conversation = socket.receive_json()["memory_id"]
+            _receive_live_ready(socket)
+            socket.send_bytes(b"\x00\x10" * 1600)
+            socket.send_json({"type": "stop"})
+            _receive_processing_started(socket)
+        return conversation
+
+    assert record() == capture
+    assert record() == capture  # A short interruption stays in the discussion.
+    with transaction() as db:
+        row = db.get(Record, capture)
+        row.data = {**row.data, "last_audio_at": (now() - timedelta(hours=3)).isoformat()}
+    later = record()
+    assert later != capture
+    assert record() == later
+
+
+def _segment(start, end, text="bonjour"):
+    return {"id": str(start), "start": start, "end": end, "text": text, "speaker": None}
+
+
+def test_speech_parts_cut_in_the_middle_of_long_pauses_only():
+    from selfhost.worker import speech_parts
+
+    segments = [_segment(0, 5), _segment(300, 310), _segment(900, 905, " "), _segment(7200, 7210)]
+    parts = speech_parts(segments, 7300.0, 600)
+    assert [(start, stop) for start, stop, _ in parts] == [(0.0, 3755.0), (3755.0, 7300.0)]
+    assert [item["start"] for item in parts[1][2]] == [7200]
+    assert len(speech_parts(segments, 7300.0, 0)) == 1
+    assert len(speech_parts([], 7300.0, 600)) == 1
+
+
+def test_long_live_capture_is_separated_into_discussions(client, admin, monkeypatch):
+    from selfhost import worker
+    from selfhost.audio import storage_path
+    from selfhost.db import Job, Record, transaction
+
+    with client.websocket_connect("/v4/listen?codec=pcm16&sample_rate=16000&source=omi", headers=admin) as socket:
+        first_id = socket.receive_json()["memory_id"]
+        _receive_live_ready(socket)
+        socket.send_bytes(b"\x00\x10" * 16000 * 2)
+        socket.send_json({"type": "stop"})
+        job_id = _receive_processing_started(socket)["job_id"]
+    job = worker.claim(job_id)
+    original = job.payload["file_id"]
+    source = storage_path(job.user_id, original)
+    commands = []
+    monkeypatch.setattr(worker.subprocess, "run", lambda command, **kwargs: commands.append(command))
+    segments = [_segment(10, 20, "matin"), _segment(7200, 7210, "midi")]
+
+    kept, duration = worker.separate_conversations(job, source, segments, 7300.0)
+
+    assert [item["text"] for item in kept] == ["matin"]
+    assert duration == 3610.0
+    assert len(commands) == 2
+    with transaction() as db:
+        live = db.get(Job, job_id)
+        first = db.get(Record, first_id)
+        second = db.get(Record, live.payload["split_conversations"][0])
+        assert first.data["file_ids"] == [live.payload["file_id"]] != [original]
+        assert first.data["continued_by"] == second.id
+        assert second.data["transcript_segments"][0]["text"] == "midi"
+        assert second.data["transcript_segments"][0]["start"] == 3590
+        assert second.data["source"] == "omi"
+        kinds = [item.kind for item in db.query(Job).filter(Job.id != job_id)]
+        assert sorted(kinds) == ["enrich", "purge_files"]
+    # The trimmed recording is already one discussion: a retry changes nothing.
+    assert worker.separate_conversations(job, source, kept, duration) == (kept, duration)
+
+
+def test_a_file_the_user_imported_is_never_separated():
+    from selfhost.worker import separable
+
+    assert separable({"file_ids": ["a"], "imported": False}, "a")
+    assert separable({"file_ids": ["a"], "imported": True, "received_at": "2026-12-18T10:00:00+00:00"}, "a")
+    assert not separable({"file_ids": ["a"], "imported": True}, "a")
+    assert not separable({"file_ids": ["a"], "starred": True}, "a")
+    assert not separable({"file_ids": ["a", "b"]}, "a")

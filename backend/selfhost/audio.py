@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import wave
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -61,6 +62,37 @@ def conversation_wire(uid, conversation_id):
         return wire(owned(db, uid, conversation_id, "conversation"))
 
 
+def conversation_chain(db, uid, conversation_id):
+    """A conversation followed by those that later audio of the same capture went to."""
+    rows = []
+    while conversation_id and all(row.id != conversation_id for row in rows):
+        row = db.get(Record, conversation_id)
+        if row is None and rows:
+            break
+        rows.append(owned(db, uid, conversation_id, "conversation"))
+        conversation_id = (rows[-1].data or {}).get("continued_by")
+    return rows
+
+
+def resume_conversation(uid, conversation_id):
+    """Conversation a reconnecting capture continues.
+
+    The app keeps one id for a whole continuous capture. Coming back hours later
+    with that id is another conversation, not the next part of the first one.
+    """
+    with transaction() as db:
+        if db.get(Record, conversation_id) is None:
+            return conversation_id
+        latest = conversation_chain(db, uid, conversation_id)[-1]
+        gap = timedelta(minutes=settings().conversation_gap_minutes)
+        last_audio = (latest.data or {}).get("last_audio_at")
+        if not gap or not last_audio or now() - datetime.fromisoformat(last_audio) <= gap:
+            return latest.id
+        following = ident()
+        latest.data = {**latest.data, "continued_by": following}
+        return following
+
+
 def enqueue_audio(
     uid,
     file_id,
@@ -70,8 +102,10 @@ def enqueue_audio(
     receipt_id=None,
     file_count=1,
     captured_at=None,
+    captured_until=None,
+    sibling_jobs=None,
 ):
-    """Admit stored audio. `captured_at` dates a recording uploaded after the fact."""
+    """Admit stored audio. `captured_at`/`captured_until` date a recording uploaded after the fact."""
     with transaction() as db:
         file_row = Record(
             id=file_id,
@@ -101,6 +135,10 @@ def enqueue_audio(
                 **row.data,
                 "file_ids": [*row.data.get("file_ids", []), file_id],
                 "status": "processing",
+                "last_audio_at": max(
+                    filter(None, [row.data.get("last_audio_at"), (captured_until or now()).isoformat()]),
+                    key=datetime.fromisoformat,
+                ),
             }
         else:
             if captured_at is not None:
@@ -112,6 +150,7 @@ def enqueue_audio(
                     "started_at": captured_at.isoformat(),
                     "finished_at": captured_at.isoformat(),
                     "received_at": now().isoformat(),
+                    "last_audio_at": (captured_until or captured_at).isoformat(),
                 }
             db.add(row)
         file_row.data = {**file_row.data, "conversation_id": row.id}
@@ -138,6 +177,8 @@ def enqueue_audio(
         # change must not rewrite the retention contract of a queued or running
         # recording.
         job = queue_audio_part(db, row, file_id, file_count, language)
+        if sibling_jobs:
+            job.payload = {**job.payload, "sibling_jobs": sibling_jobs}
         if receipt_id:
             db.add(
                 Record(
@@ -708,6 +749,7 @@ async def listen(socket: WebSocket):
             return selected_profile(db, user.id, "stt")
 
     try:
+        initial_conversation_id = await run_in_threadpool(resume_conversation, user.id, initial_conversation_id)
         profile = await run_in_threadpool(prepare_conversation, initial_conversation_id)
         vocabulary = [
             word

@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     # Media/enrichment jobs are retried by `recover` up to this many attempts
     # before their conversation is marked failed instead of staying processing.
     job_retry_attempts: int = 3
+    # Minutes without speech, or without any recording, after which what follows
+    # is another conversation. 0 never separates.
+    conversation_gap_minutes: int = 10
     mcp_enabled: bool = False
     mcp_public_url: str = ""
     mcp_access_minutes: int = 15
@@ -108,6 +111,8 @@ class Settings(BaseSettings):
             raise ValueError("OLLOMI_STT_TIMEOUT_SECONDS must be at least 30 and below OLLOMI_JOB_LEASE_SECONDS")
         if not 1 <= self.job_retry_attempts <= 10:
             raise ValueError("OLLOMI_JOB_RETRY_ATTEMPTS must be between 1 and 10")
+        if not 0 <= self.conversation_gap_minutes <= 1440:
+            raise ValueError("OLLOMI_CONVERSATION_GAP_MINUTES must be between 0 and 1440")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         (self.data_dir / "files").mkdir(exist_ok=True)
         if self.mcp_enabled:
